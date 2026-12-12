@@ -1,0 +1,36 @@
+--- a/src/mcp-qzone.js
++++ b/src/mcp-qzone.js
+@@ -21,13 +21,26 @@
+ let cache = { at: 0, cookies: '', uin: '', gtk: 0 };
+ async function auth() {
+   if (cache.cookies && Date.now() - cache.at < 240000) return cache;
+-  const c = await napcat('get_cookies', { domain: 'qzone.qq.com' });
+-  const cookies = String(c?.data?.cookies ?? '');
+-  const uin = (cookies.match(/uin=o(\d+)/) || [])[1] || '';
+-  const pskey = (cookies.match(/p_skey=([^;]+)/) || [])[1] || '';
+-  let gtk = pskey ? hash33(pskey) : 0;
+-  if (!gtk) { try { const cs = await napcat('get_csrf_token', { domain: 'qzone.qq.com' }); gtk = Number(cs?.data?.token ?? 0); } catch {} }
+-  if (!cookies || !uin) throw new Error('拿不到 QQ空间登录态：NapCat 未登录或没有 qzone cookie');
++  // 登录态偶尔会"空一拍"（网关刚重启、或 cookie 尚未刷新）—— 重试两次再判失败。
++  let cookies = '';
++  let uin = '';
++  let pskey = '';
++  let gtk = 0;
++  for (let attempt = 0; attempt < 3; attempt++) {
++    try {
++      const c = await napcat('get_cookies', { domain: 'qzone.qq.com' });
++      cookies = String(c?.data?.cookies ?? '');
++      uin = (cookies.match(/uin=o(\d+)/) || [])[1] || '';
++      pskey = (cookies.match(/p_skey=([^;]+)/) || [])[1] || '';
++      gtk = pskey ? hash33(pskey) : 0;
++      if (!gtk) { try { const cs = await napcat('get_csrf_token', { domain: 'qzone.qq.com' }); gtk = Number(cs?.data?.token ?? 0); } catch {} }
++      if (cookies && uin) break;
++    } catch {}
++    await new Promise((r) => setTimeout(r, 800));
++  }
++  if (!cookies || !uin) {
++    throw new Error(`拿不到 QQ空间登录态（已重试 3 次）：cookie ${cookies ? '有' : '空'}，uin ${uin || '无'}，p_skey ${pskey ? '有' : '无'}。多半是 QQ 侧登录失效，需要在设置页重新登录。`);
++  }
+   cache = { at: Date.now(), cookies, uin, gtk };
+   return cache;
+ }

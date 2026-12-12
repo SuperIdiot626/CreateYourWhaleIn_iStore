@@ -1,0 +1,198 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -7106,6 +7106,133 @@
+           return;
+         }
+ 
++        // 发一张普通图片（不是收藏表情）。2026-12-12：她原本没有任何发图工具。
++        // 走和表情/文本同一条 sendChain，保证"先文字后图"的顺序不被并发打乱；
++        // 防护与表情一致（agent token / 模式 / 白名单 / 静默 / 频率）。
++        if (req.method === 'POST' && url.pathname === '/api/socialV2/send-image') {
++          const body = await readBody();
++          const key = String(body.key ?? '').trim();
++          const image = String(body.image ?? '').trim();
++          const replyToMessageId = body.replyToMessageId;
++          const atUserId = body.atUserId ?? null;
++          if (!key || !image) { sendJson({ ok: false, error: 'key 和 image 不能为空' }, 400); return; }
++          if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
++          if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
++          if (currentMode !== 'reserved2') { sendJson({ ok: false, error: '该接口仅 reserved2 模式可用' }, 403); return; }
++          if (!req.headers['x-agent-token']) { sendJson({ ok: false, error: 'reserved2 模式发送必须携带 agent token' }, 403); return; }
++          const m = /^(group|private):(\d+)$/.exec(key);
++          if (!m) { sendJson({ ok: false, error: 'key 格式应为 group:群号 或 private:QQ号' }, 400); return; }
++          const kind = m[1];
++          const id = Number(m[2]);
++          if (!Number.isFinite(id) || id <= 0 || !modeAllowed(key, kind, id, cfg, currentMode)) {
++            sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return;
++          }
++          if (shouldBlockSilentReply(key)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许发送' }, 403); return; }
++          if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '' && !/^-?[1-9]\d*$/.test(String(replyToMessageId).trim())) {
++            sendJson({ ok: false, error: 'replyToMessageId 必须是非零整数' }, 400); return;
++          }
++
++          // 解析图片字节：URL 走 safe-fetch（SSRF + 魔数校验/私有头归一化）；base64/data URI 直接解码
++          let imgBuf = null;
++          try {
++            if (/^https?:\/\//i.test(image)) {
++              const r = await safeFetchImageBuffer(image, MAX_MEDIA_BYTES);
++              imgBuf = r.buffer;
++            } else if (/^(base64:\/\/|data:image\/)/i.test(image)) {
++              const raw = image.replace(/^base64:\/\//i, '').replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
++              imgBuf = Buffer.from(raw, 'base64');
++            } else {
++              throw new Error('image 必须是 http(s) URL、base64:// 或 data:image/...');
++            }
++            if (!imgBuf || imgBuf.length < 16) throw new Error('图片数据为空或 base64 不合法');
++            if (imgBuf.length > MAX_MEDIA_BYTES) throw new Error('图片超过大小上限');
++            const dims = getImageDimensions(imgBuf);
++            if (dims && dims.width * dims.height > MAX_MEDIA_PIXELS) throw new Error(`图片像素超限（${dims.width}x${dims.height}）`);
++          } catch (error) {
++            sendJson({ ok: false, error: `图片无效：${error?.message ?? error}` }, 400); return;
++          }
++
++          const sendCfg = cfg.socialV2?.send ?? {};
++          const nowI = Date.now();
++          try {
++            const stI = getSocialV2State(key);
++            const fishBlockI = fishGuardSendBlock(key, stI);
++            if (fishBlockI) { sendJson({ ok: false, error: fishBlockI.error }, 403); return; }
++            const tokenBlockI = tokenGuardSendBlock(key, stI, 1);
++            if (tokenBlockI) { sendJson({ ok: false, error: tokenBlockI.error }, 429); return; }
++            const maxPerMinute = Number(sendCfg.maxSendPerMinute) || 0;
++            const maxPerHour = Number(sendCfg.maxSendPerHour) || 0;
++            const recentMinute = (stI.sendTimes || []).filter((t) => nowI - t < 60000).length;
++            const recentHour = (stI.sendTimes || []).filter((t) => nowI - t < 3600000).length;
++            if ((maxPerMinute > 0 && recentMinute + 1 > maxPerMinute) || (maxPerHour > 0 && recentHour + 1 > maxPerHour)) {
++              sendJson({ ok: false, error: '发送频率超限，请稍后再试' }, 429); return;
++            }
++            stI.sendTimes.push(nowI);
++            if (stI.sendTimes.length > 500) stI.sendTimes = stI.sendTimes.slice(-500);
++
++            const segments = [];
++            if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
++              segments.push({ type: 'reply', data: { id: String(replyToMessageId).trim() } });
++            }
++            if (atUserId && kind === 'group') segments.push({ type: 'at', data: { qq: String(atUserId) } });
++            segments.push({ type: 'image', data: { file: 'base64://' + imgBuf.toString('base64') } });
++            const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
++            const params = kind === 'private' ? { user_id: id, message: segments } : { group_id: id, message: segments };
++            const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
++
++            let resolveSend, rejectSend;
++            const sendResult = new Promise((resolve, reject) => { resolveSend = resolve; rejectSend = reject; });
++            sendChain = sendChain.then(async () => {
++              try {
++                await sleep(randInt(400, 1200));
++                const res = await fetch(`${httpUrl}/${action}`, {
++                  method: 'POST',
++                  headers: {
++                    'content-type': 'application/json',
++                    ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {}),
++                  },
++                  body: JSON.stringify(params),
++                  signal: AbortSignal.timeout(30000),
++                });
++                const rb = await res.json().catch(() => ({}));
++                if (!res.ok || rb.status !== 'ok' || rb.retcode !== 0) {
++                  throw new Error(`OneBot ${action} 失败: ${rb.wording || rb.retcode || res.status}`);
++                }
++                resolveSend(rb.data);
++              } catch (error) { rejectSend(error); }
++            });
++            const sentData = await sendResult;
++            const messageId = sentData?.message_id ?? null;
++
++            stI.recentMessages.push({
++              messageId: messageId ? String(messageId) : null,
++              sender: '我', text: '[图片]', plain: '[图片]',
++              quoteTargetIsSelf: false, isOwner: true, ownerLabel: '我', isSelf: true,
++              media: [], hasMedia: true, forwardIds: [], hasForward: false, time: Date.now(),
++            });
++            const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
++            if (stI.recentMessages.length > recentLimit) stI.recentMessages.splice(0, stI.recentMessages.length - recentLimit);
++            stI.lastAiReplyAt = nowI;
++            stI.lastActionAt = nowI;
++            stI.wakeConfig.noActionCount = 0;
++            stI.preSleepWaitSatisfiedAt = 0;
++            stI.preSleepWaitObservedAt = 0;
++            stI.preSleepWaitAccumMs = 0;
++            saveSocialV2State();
++            scheduleReplyCheckV2(key);
++            log(`[image] 工具发送图片 ${key}: ${Math.round(imgBuf.length / 1024)}KB`);
++            appendActivity(`${key} [image] 工具发送图片 ${Math.round(imgBuf.length / 1024)}KB`);
++            sendJson({ ok: true, key, messageId, bytes: imgBuf.length });
++          } catch (error) {
++            const stI = getSocialV2State(key);
++            const idxI = stI.sendTimes.indexOf(nowI);
++            if (idxI >= 0) stI.sendTimes.splice(idxI, 1);
++            saveSocialV2State();
++            log(`[image] 工具发送图片失败 ${key}: ${error?.message ?? error}`);
++            sendJson({ ok: false, error: `发送图片失败：${error?.message ?? error}` }, 500);
++          }
++          return;
++        }
+         if (req.method === 'POST' && url.pathname === '/api/socialV2/send-sticker') {
+           if (!stickerEnabled()) { sendJson({ ok: false, error: '表情包体系已关闭' }, 403); return; }
+           const body = await readBody();
+--- a/src/mcp-snowluma-safe.js
++++ b/src/mcp-snowluma-safe.js
+@@ -1676,6 +1676,44 @@
+ );
+ 
+ server.tool(
++  'qq_send_image',
++  '发一张图片到会话（普通图片，不是收藏表情）。image 可以填：① 公网图片 URL；' +
++    '② "album:<id>" 发你自己相册里的图（用 album_list 拿 id）；③ base64:// 数据。' +
++    '想配文字就先用 qq_send_message 发一句话，再单独发图。',
++  {
++    key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
++    token: z.string().describe('会话令牌'),
++    image: z.string().min(1).describe('图片 URL / album:<id> / base64://'),
++    replyToMessageId: z.union([z.number(), z.string()]).optional().describe('要引用/回复的消息 id'),
++    atUserId: z.union([z.number(), z.string()]).optional().describe('群聊要 @ 的人 QQ 号'),
++  },
++  async ({ key, token, image, replyToMessageId, atUserId }) => {
++    try {
++      let img = String(image).trim();
++      // album:<id>：直接从她自己的相册取原图转 base64
++      if (/^album:/i.test(img)) {
++        const id = img.slice(6).trim();
++        const idxFile = '/root/.dsh/fish-album/index.json';
++        const idx = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
++        const entry = (idx.items || []).find((x) => x.id === id);
++        if (!entry) throw new Error(`相册里没有 ${id}`);
++        const buf = fs.readFileSync(entry.file);
++        img = 'base64://' + buf.toString('base64');
++      }
++      const data = await agentApi('/api/socialV2/send-image', {
++        method: 'POST',
++        body: JSON.stringify({ key, image: img, replyToMessageId, atUserId: atUserId ?? null }),
++        headers: { 'x-agent-token': token },
++        timeoutMs: 120000,
++      });
++      return { content: [{ type: 'text', text: `已发出图片（messageId=${data?.messageId ?? '?'}，${Math.round((data?.bytes || 0) / 1024)} KB）` }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `发图失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
+   'qq_set_avatar',
+   '换你自己的 QQ 头像。image 传公网图片 URL（http/https）。**只在主人明确要求时改**。' +
+     '会先把图下载到本地校验确实是图片，再转给网关。',
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -39,6 +39,12 @@
+         （qq_get_self_image 是另一套：Q 版小鲸鱼形象，不是 QQ 头像，别混。）
+       · 主人让你改名/换签名/改性别 → qq_set_profile；让你换头像 → qq_set_avatar（给图片 URL）。
+ 
++      【发图片】（2026-12-12 新增）
++      · qq_send_image(key, token, image)：image 可填 ① 公网图片 URL ② "album:<id>"（你自己相册里的图）
++        ③ base64://。想配文字就先用 qq_send_message 发一句，再单独发图。
++      · 别拿 qq_send_sticker 当发图 —— 那个只发收藏表情。
++      · 主人在布置任务/盯进度时，能发图就发图（比如把刚存的那张展示给他），比纯描述清楚。
++
+       【你自己的相册】（2026-12-12 新增）
+       · 存网图：album_save(url, note, tags)——note 写一句"这是什么/为什么存"，tags 写 2-4 个关键词。
+       · 存聊天里的图：album_save_from_message(key, token, messageId, note, tags)。

@@ -787,3 +787,43 @@ album_delete(测试条目) → 剩 1 张
 ```
 
 > 首张收藏：她自己的 QQ 头像（备注「我自己的头像，存一张留着」）。
+
+# 第十阶段：她能发图片了 + 空间登录态自愈（2026-12-12）
+
+## A. 她没法发图片（确认属实）
+
+**她的原话**：「我发不了图，手上没有发图片的工具」。查代码确认：
+
+- 桥接只有 `/api/send/group|private|reply`（纯文本）、`/api/send/voice`、`/api/socialV2/send-sticker`（**仅收藏表情**）
+- `mcp-snowluma-safe.js` 里**没有任何发图工具**
+
+**修法**（补齐整条链路，不绕过桥接的防护）：
+
+| 层 | 改动 |
+|---|---|
+| bridge | 新增 `POST /api/socialV2/send-image`：与表情/文本**共用 sendChain**（保序），防护一致（agent token / 模式 / 白名单 / 静默 / 频率 / 引用） |
+| bridge | 图片解析：URL 走 `safeFetchImageBuffer`（SSRF + 魔数校验 + QQ 私有头归一化）；`base64://` / `data:image/` 直接解码；校验大小与像素上限 |
+| MCP | 新增 `qq_send_image(key, token, image, replyToMessageId?, atUserId?)`，`image` 支持 **公网 URL / `album:<id>`（她相册里的图）/ base64://** |
+| 预设 | 加「发图片」用法，并写明「别拿 qq_send_sticker 当发图」 |
+
+**实测**：`qq_send_image(key=private:1078820859, image=album:img_mxjqhuhl_ceec8e)`
+→ `已发出图片（messageId=-737778128，57 KB）` ✅
+
+## B. 空间"拿不到登录态"—— 是 12-04 的旧报错
+
+查 `state/tool-calls.jsonl`：那条 `拿不到 QQ空间登录态：NapCat 未登录或没有 qzone cookie`
+发生在 **2026-12-04**。今天实测 `qzone_albums` 正常返回 **22 个相册**，
+`get_cookies` 也能拿到完整 cookie（含 uin/skey/p_skey）。
+
+**根因**：网关刚重启后 cookie 尚未就绪时，`auth()` 一次拿空就直接抛错，没有任何重试。
+
+**修法**：`mcp-qzone.js` 的 `auth()` 改成**最多重试 3 次（间隔 800ms）**，
+失败时把诊断信息带进错误文案（cookie 有/空、uin 有无、p_skey 有无），
+方便一眼判断是"还没刷新"还是"真需要重新登录"。
+
+## 验证
+
+```
+空间相册：✅ 22 个
+发图工具 qq_send_image：✅
+```
