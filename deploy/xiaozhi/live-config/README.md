@@ -11,15 +11,15 @@
 | 文件 | 线上位置 | 说明 |
 |---|---|---|
 | `agent.cordis.yml` | `/root/.dsh/surfcore/dsh/agent-presets/qq-chat-v2/agent.cordis.yml` | 她的系统提示词（人格、工具说明、板子/小黑盒/本子） |
-| `cordis.patch.yml` | `/root/.dsh/profiles/web/cordis.patch.yml` | DSH profile 的插件/MCP 注册（含 mcp-board、mcp-heybox） |
+| `cordis.patch.yml` | `/root/.dsh/profiles/web/cordis.patch.yml` | DSH profile 的插件/MCP 注册（mcp-qq / mcp-qzone / mcp-bili / mcp-heybox / mcp-album / mcp-board / mcp-web / mcp-host） |
 | `0009-qq-tool-restrict-heybox.patch` | `plugins/surfcore/qq-tool-restrict.mjs` | 工具白名单补丁（放行 `mcp__heybox__`） |
 
 ## 怎么恢复（升级/重装后）
 
 1. **提示词**：把 `agent.cordis.yml` 覆盖回线上同名路径。
    注意先备份线上版本；如果新版 SurfCore 改了预设结构，要按新结构合并，**不要盲目整份覆盖**。
-2. **MCP 注册**：`cordis.patch.yml` 里的 `mcp-board` / `mcp-heybox` 两块，按同样格式插回 profile。
-   这两个块依赖 `src/mcp-board.js`、`src/mcp-heybox.js`（在 `deploy/xiaozhi/`，属于本仓库，可直接部署）。
+2. **MCP 注册**：`cordis.patch.yml` 里的 `mcp-*` 块（8 个平台服务），按同样格式插回 profile。
+   这些服务依赖 `deploy/xiaozhi/mcp/<平台>/*.js`（属于本仓库，用 `bootstrap/install.sh` 一键部署）。
 3. **白名单**：在 `plugins/surfcore/qq-tool-restrict.mjs` 的 MCP 前缀数组里加 `'mcp__heybox__',`
    （或套用 `0009` 补丁）。
 4. 重启 DSH，并重新拉起 PT 中继：

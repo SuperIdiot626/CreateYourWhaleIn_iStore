@@ -21,33 +21,36 @@
 # === qq-bridge MCP BEGIN ===
 # 由 scripts/setup-dsh.mjs 维护；这段区块会被整体替换，请勿手工编辑内部条目。
 - insert:
-    - id: mcp-snowluma
+    # QQ 平台：消息 / 资料 / 笔记（2026-12-12 按平台重命名）
+    - id: mcp-qq
       name: '@deepseek-ai/dsh-mcp-client'
       config:
-        serverName: snowluma
+        serverName: qq
         transport: stdio
         command: '/usr/local/bin/node'
         args:
-          - '/root/.dsh/surfcore/src/mcp-snowluma-safe.js'
+          - '/root/.dsh/surfcore/src/mcp-qq.js'
         toolCallTimeoutMs: 725000
 - insert:
-    - id: mcp-snowluma-host
+    # 宿主内部工具（不属于任何平台）
+    - id: mcp-host
       name: '@deepseek-ai/dsh-mcp-client'
       config:
-        serverName: snowluma-host
+        serverName: host
         transport: stdio
         command: '/usr/local/bin/node'
         args:
           - '/root/.dsh/surfcore/src/mcp-host-server.js'
 - insert:
-    - id: mcp-web-search-safe
+    # 联网搜索（平台无关）
+    - id: mcp-web
       name: '@deepseek-ai/dsh-mcp-client'
       config:
-        serverName: web-search-safe
+        serverName: web
         transport: stdio
         command: '/usr/local/bin/node'
         args:
-          - '/root/.dsh/surfcore/src/mcp-web-search-safe.js'
+          - '/root/.dsh/surfcore/src/mcp-web.js'
 - id: agent-default-model
   name: "@deepseek-ai/dsh-agent-default-model"
   config:
@@ -111,7 +114,7 @@
         args:
           - '/root/.dsh/surfcore/src/mcp-heybox.js'
         toolCallTimeoutMs: 40000
-    # 她自己的相册/收藏（2026-12-12）
+    # 她自己的相册/收藏（跨平台，自研）
     - id: mcp-album
       name: '@deepseek-ai/dsh-mcp-client'
       config:
@@ -119,5 +122,5 @@
         transport: stdio
         command: '/usr/local/bin/node'
         args:
-          - '/root/.dsh/surfcore/src/mcp-fish-album.js'
+          - '/root/.dsh/surfcore/src/mcp-album.js'
         toolCallTimeoutMs: 40000
