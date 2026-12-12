@@ -29,7 +29,7 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 项 | 内容 |
 |---|---|
 | MCP serverName | `qq` |
-| 工具数 | 52 |
+| 工具数 | 53 |
 | 源码 | [`mcp/qq/mcp-qq.js`](mcp/qq/mcp-qq.js) |
 | 部署 | `/root/.dsh/surfcore/src/mcp-qq.js` |
 | 依赖 | SnowLuma 网关（OneBot HTTP/WS）+ 桥接控制台 |
@@ -51,6 +51,7 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 名片赞 | `qq_like_profile`（给好友点赞） `qq_profile_likes`（看收到的赞/谁赞的） |
 | 戳一戳/拍一拍 | `qq_recent_pokes`（谁戳了谁、动作、后缀） `qq_send_poke`（去戳别人） |
 | 自由戳 | `qq_poke_anyone`（想戳谁就戳谁：主人授权、同一人 60 秒 1 次、每小时 20 次） |
+| 被拍文案 | qq_my_poke_suffix（看自己的拍一拍后缀；自戳时自动拼上） |
 | 本子（日记） | `qq_note_append` `qq_note_list` `qq_note_read` |
 | 记忆 | `qq_memory_append` `qq_memory_query` `qq_memory_remove` `qq_memory_clear` |
 | 黑话 | `qq_slang_query` `qq_slang_submit` |

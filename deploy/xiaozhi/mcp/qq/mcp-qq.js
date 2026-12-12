@@ -916,6 +916,28 @@ if (cfg.socialV2?.tools?.sendPoke !== false) {
 }
 
 server.tool(
+  'qq_my_poke_suffix',
+  '看你自己的**被拍文案**（别人戳你时会显示的那句后缀，比如「的尾巴，整条鱼都抖一下」）。' +
+    '这是从别人戳你的事件里学到的；改它只能让人在 QQ App 里改。',
+  {},
+  async () => {
+    let s = '';
+    try { s = fs.readFileSync('/root/.dsh/surfcore/state/self-poke-suffix.txt', 'utf8').trim(); } catch {}
+    if (!s) {
+      try {
+        const social = JSON.parse(fs.readFileSync('/root/.dsh/surfcore/state/social-v2.json', 'utf8'));
+        const conv = (social.conversations || {})['private:' + String(cfg?.ownerQQ ?? '')] || {};
+        for (const msg of (conv.recentMessages || []).slice().reverse()) {
+          const m = String(msg?.text || '').match(/（后缀：「([^」]+)」）/);
+          if (m) { s = m[1]; break; }
+        }
+      } catch {}
+    }
+    return { content: [{ type: 'text', text: s ? `我的被拍文案：「${s}」` : '还不知道我的被拍文案（最近没人带后缀戳过我）。' }] };
+  },
+);
+
+server.tool(
   'qq_poke_anyone',
   '**想戳谁就戳谁**：给任意 QQ 号发一个私聊拍一拍（不受"当前会话"限制）。' +
     '主人已授权，但有分寸：同一人 60 秒只能戳 1 次、每小时最多 20 次，别拿去刷陌生人。' +
