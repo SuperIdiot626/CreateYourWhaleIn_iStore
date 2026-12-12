@@ -1,0 +1,151 @@
+--- a/src/mcp-qq.js
++++ b/src/mcp-qq.js
+@@ -1504,7 +1504,7 @@
+ 
+ const AVATAR_HOSTS = ['https://q1.qlogo.cn', 'https://q2.qlogo.cn', 'https://q3.qlogo.cn'];
+ 
+-async function fetchOwnAvatar(qq, size = 640) {
++async function fetchAvatar(qq, size = 640) {
+   const want = [640, 100, 40].includes(Number(size)) ? Number(size) : 640;
+   let lastErr = null;
+   for (const host of AVATAR_HOSTS) {
+@@ -1563,7 +1563,7 @@
+   async ({ size }) => {
+     try {
+       const me = await myLoginInfo();
+-      const img = await fetchOwnAvatar(me.userId, size ?? 640);
++      const img = await fetchAvatar(me.userId, size ?? 640);
+       return {
+         content: [
+           { type: 'text', text: `我的 QQ 头像（${me.nickname || me.userId}，${img.buffer.length} 字节）：${img.url}` },
+@@ -1587,6 +1587,112 @@
+   }
+ }
+ 
++// ── 看别人的资料 / 头像 / 名片赞（2026-12-12）──────────────────────────
++// 需求：她看不到别人的资料、不能给别人名片点赞、也看不到自己收到的赞。
++// 网关能力：get_stranger_info（任意 QQ 资料）、qlogo 头像 CDN、send_like（名片赞）、
++//           get_profile_like（赞的统计与用户列表，user_id=0 表示自己）。
++
++server.tool(
++  'qq_profile',
++  '看**任意 QQ 号**的资料：昵称、性别、年龄、等级、个性签名、头像地址。' +
++    '想了解群友/好友时用；看自己的用 qq_my_profile。',
++  { user_qq: z.number().int().positive().describe('要看的 QQ 号') },
++  async ({ user_qq }) => {
++    try {
++      const qq = String(Math.trunc(Number(user_qq)));
++      const info = await onebot('get_stranger_info', { user_id: Number(qq) });
++      const avatarUrl = `${AVATAR_HOSTS[0]}/g?b=qq&nk=${qq}&s=640`;
++      const lines = [
++        `QQ 号：${qq}`,
++        `昵称：${info?.nickname || '(未知)'}`,
++        `性别：${info?.sex || 'unknown'}　年龄：${info?.age ?? '?'}　等级：${info?.qq_level ?? info?.level ?? '?'}`,
++        `个性签名：${info?.long_nick || '(空)'}`,
++        `头像：${avatarUrl}`,
++      ];
++      return { content: [{ type: 'text', text: lines.join('\n') }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `看他/她的资料失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qq_avatar',
++  '看**任意 QQ 号**的头像（直接返回图片，能真的看到）。size 可选 640 / 100 / 40。',
++  {
++    user_qq: z.number().int().positive().describe('要看的 QQ 号'),
++    size: z.number().optional().describe('边长像素：640（默认）/ 100 / 40'),
++  },
++  async ({ user_qq, size }) => {
++    try {
++      const qq = String(Math.trunc(Number(user_qq)));
++      const img = await fetchAvatar(qq, size ?? 640);
++      return {
++        content: [
++          { type: 'text', text: `${qq} 的 QQ 头像（${img.buffer.length} 字节）：${img.url}` },
++          { type: 'image', mimeType: img.mimeType, data: img.buffer.toString('base64') },
++        ],
++      };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `看头像失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qq_like_profile',
++  '给好友的**名片（资料卡）点赞**，即 QQ 里"给 TA 点个赞"。times 默认 1，最多 10；' +
++    '同一好友每天有上限，别刷。只在主人要求、或你真心想鼓励某人时用。',
++  {
++    user_qq: z.number().int().positive().describe('要点赞的好友 QQ 号'),
++    times: z.number().int().min(1).max(10).optional().describe('点几个赞，默认 1（最多 10）'),
++  },
++  async ({ user_qq, times }) => {
++    try {
++      const qq = Math.trunc(Number(user_qq));
++      const n = Math.min(10, Math.max(1, Number(times ?? 1)));
++      await onebot('send_like', { user_id: qq, times: n });
++      return { content: [{ type: 'text', text: `已给 ${qq} 点了 ${n} 个名片赞` }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `名片点赞失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qq_profile_likes',
++  '查**资料卡点赞**：总共收到多少赞、今天新增多少、最近是谁赞的。' +
++    '不传 user_qq 就是查你自己收到的赞；想看别人的资料赞也可以传对方 QQ。',
++  { user_qq: z.number().int().positive().optional().describe('要查的 QQ 号；省略=自己') },
++  async ({ user_qq }) => {
++    try {
++      const target = user_qq === undefined ? 0 : Math.trunc(Number(user_qq));
++      const d = await onebot('get_profile_like', { user_id: target, start: 0, count: 20 });
++      const vote = d?.voteInfo || {};
++      const fav = d?.favoriteInfo || {};
++      const users = (vote.userInfos || []).map((u) => ({
++        qq: Number(u.uin || u.user_id || u.uid || 0) || undefined,
++        name: u.name || u.nick || '',
++        time: u.time || u.last_time || 0,
++      })).filter((u) => u.qq || u.name);
++      const who = user_qq === undefined ? '我' : String(user_qq);
++      const lines = [
++        `${who} 的资料卡点赞：`,
++        `· 总赞数：${vote.total_count ?? '?'}　今日新增：${vote.new_count ?? 0}`,
++        `· 收藏数：${fav.total_count ?? 0}　今日收藏：${fav.today_count ?? 0}`,
++      ];
++      if (users.length) {
++        lines.push('· 最近点赞的人：' + users.slice(0, 10).map((u) => `${u.name || u.qq}`).join('、'));
++      } else {
++        lines.push('· 最近点赞的人：暂无明细（可能对方隐藏了）');
++      }
++      return { content: [{ type: 'text', text: lines.join('\n') }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `查点赞失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
+ server.tool(
+   'qq_set_profile',
+   '改你自己的 QQ 资料（昵称 / 个性签名 / 性别）。**只在主人明确要求时改**，不要自己心血来潮就改名；' +
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -39,6 +39,15 @@
+         （qq_get_self_image 是另一套：Q 版小鲸鱼形象，不是 QQ 头像，别混。）
+       · 主人让你改名/换签名/改性别 → qq_set_profile；让你换头像 → qq_set_avatar（给图片 URL）。
+ 
++      【看别人的资料 / 名片赞】（2026-12-12 新增）
++      · 想看某个人什么来头：qq_profile(QQ号) 看昵称/性别/年龄/等级/签名；
++        qq_avatar(QQ号) 直接看头像（能真的看到）。
++      · 给好友**名片点赞**：qq_like_profile(QQ号, times?)——每天有上限、别刷，
++        只在主人要求或你真心想鼓励某人时用。
++      · 看**收到的赞**：qq_profile_likes() 查自己的（谁赞过你、今天新增几个）；
++        传 QQ 号可查别人的。主人夸你时可以先看一眼他有没有给你点过赞。
++
++
+       【QQ空间互动】（2026-12-12 新增）
+       · 想看好朋友的空间：先用 qzone_friends 拿对方 QQ 号 → qzone_feeds(uin=那个号) 拉说说。
+       · 看说说：qzone_feeds（tid 就从这里拿，同时会记住"这条说说属于谁"）；

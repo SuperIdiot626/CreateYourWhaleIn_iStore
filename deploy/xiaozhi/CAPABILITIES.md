@@ -29,7 +29,7 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 项 | 内容 |
 |---|---|
 | MCP serverName | `qq` |
-| 工具数 | 46 |
+| 工具数 | 50 |
 | 源码 | [`mcp/qq/mcp-qq.js`](mcp/qq/mcp-qq.js) |
 | 部署 | `/root/.dsh/surfcore/src/mcp-qq.js` |
 | 依赖 | SnowLuma 网关（OneBot HTTP/WS）+ 桥接控制台 |
@@ -47,6 +47,8 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 表情包 | `qq_list_stickers` `qq_get_sticker_image` `qq_send_sticker` `qq_collect_sticker` `qq_sticker_note` |
 | 图片 | `qq_send_image` |
 | 自己的资料/头像 | `qq_my_profile` `qq_my_avatar` `qq_set_profile` `qq_set_avatar` `qq_get_self_image` |
+| 别人的资料/头像 | qq_profile（任意 QQ 资料） qq_avatar（任意 QQ 头像） |
+| 名片赞 | qq_like_profile（给好友点赞） qq_profile_likes（看收到的赞/谁赞的） |
 | 本子（日记） | `qq_note_append` `qq_note_list` `qq_note_read` |
 | 记忆 | `qq_memory_append` `qq_memory_query` `qq_memory_remove` `qq_memory_clear` |
 | 黑话 | `qq_slang_query` `qq_slang_submit` |
