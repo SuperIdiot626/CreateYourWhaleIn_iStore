@@ -827,3 +827,49 @@ album_delete(测试条目) → 剩 1 张
 空间相册：✅ 22 个
 发图工具 qq_send_image：✅
 ```
+
+# 第十一阶段：QQ空间评论 / 回复评论 / 点赞（2026-12-12）
+
+**需求**：她在 QQ空间没法评论、也没法回复评论。
+
+## 关键发现：回复评论要 comment_id，而 web 接口不给
+
+- 网关（SnowLuma）原生支持 `comment_qzone` / `like_qzone` / `unlike_qzone`
+- `comment_qzone` 回复一级评论需要 `comment_id` + `comment_uin`
+- **web 接口（`emotion_cgi_msgdetail_v6`）的 commentlist 里没有 `commentid`** —— 只有 name/content/uin
+- **网关自己的 `get_qzone_msg_detail` 给**：`comments[].comment_id / uin / name / content / replies`
+
+所以详情优先走网关。
+
+## 新增 4 个工具（`mcp-qzone.js`）
+
+| 工具 | 作用 |
+|---|---|
+| `qzone_comment_detail` | 看说说详情 + 评论（**含 comment_id**，回复评论时要用） |
+| `qzone_comment` | 评论说说；回复一级评论加 `comment_id` + `comment_uin`；楼中楼加 `reply_uin` + `reply_name` |
+| `qzone_like` | 点赞 |
+| `qzone_unlike` | 取消点赞 |
+
+白名单无需改动（`mcp__qzone__` 前缀早已放行）。
+
+## 实测
+
+```
+工具列表: qzone_feeds, qzone_comments, qzone_comment_detail, qzone_comment,
+          qzone_like, qzone_unlike, qzone_feed_images, qzone_albums, qzone_album_photos
+
+点赞: 已点赞 ✅
+取消: 已取消点赞 ✅（已还原）
+回复评论: 评论已发（comment_id=1）✅
+
+详情回读：
+  comments[0] = 啊这！「再接再厉呀，大肥鱼！」
+    replies[0] = 大肥鱼「谢谢你当时那句鼓励，我记住了。」
+    parent_comment_id=1  parent_comment_uin=1078820859
+```
+
+> 测试用的那条回复在她自己的测试说说上（可见），其余点赞已取消、无残留。
+
+## 提示词
+
+加了一段「QQ空间互动」：什么时候用、怎么回复、**分寸要求**（只在主人要求或真有意思时说一句，别刷存在感、别写客服腔）。

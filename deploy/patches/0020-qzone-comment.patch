@@ -1,0 +1,128 @@
+--- a/src/mcp-qzone.js
++++ b/src/mcp-qzone.js
+@@ -95,6 +95,108 @@
+   return { content: [{ type: 'text', text: JSON.stringify({ ok: true, tid, commentCount: Number(d.cmtnum ?? 0), comments: pickComments(d.commentlist) }, null, 2) }] };
+ });
+ 
++// ── 空间互动：评论 / 回复评论 / 点赞（2026-12-12）──────────────────────
++//
++// 网关（SnowLuma）原生支持 comment_qzone / like_qzone / unlike_qzone。
++// 关键：**回复一级评论**要 comment_id + comment_uin，而 web 接口不给这两个字段；
++// 网关自己的 get_qzone_msg_detail 给（comments[].comment_id / uin / replies）。
++// 所以详情优先走网关，失败再退回 web。
++
++server.tool(
++  'qzone_comment_detail',
++  '看某条说说的详情与评论（含**评论 id**，回复评论时要用）。tid 从 qzone_feeds 拿。',
++  { tid: z.string(), uin: z.number().optional() },
++  async ({ tid, uin }) => {
++    try {
++      const a = await auth();
++      const target = Number(uin ?? a.uin);
++      const d = await napcat('get_qzone_msg_detail', { tid: String(tid), uin: target });
++      if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
++      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, tid, ...d.data }, null, 2) }] };
++    } catch (e) {
++      return { content: [{ type: 'text', text: `读评论详情失败：${e?.message ?? e}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qzone_comment',
++  '在 QQ空间说说下评论，或回复某条评论。' +
++    'tid 来自 qzone_feeds；普通评论只传 tid + content。' +
++    '回复一级评论要再加 comment_id + comment_uin（来自 qzone_comment_detail）。' +
++    '**只在主人要求、或你真有话想说时用**，别到处刷评论。',
++  {
++    tid: z.string().describe('说说 tid'),
++    content: z.string().describe('评论内容（回复楼中楼只能纯文字）'),
++    target_uin: z.number().optional().describe('说说所属 QQ 号（默认自己）'),
++    comment_id: z.string().optional().describe('一级父评论 id（回复评论时给，来自 qzone_comment_detail）'),
++    comment_uin: z.number().optional().describe('一级父评论作者 QQ 号'),
++    reply_uin: z.number().optional().describe('楼中楼里要回复的人的 QQ 号'),
++    reply_name: z.string().optional().describe('楼中楼里要回复的人的昵称'),
++  },
++  async ({ tid, content, target_uin, comment_id, comment_uin, reply_uin, reply_name }) => {
++    if (comment_id !== undefined && comment_uin === undefined) {
++      return { content: [{ type: 'text', text: '回复评论时必须同时给 comment_id 和 comment_uin' }], isError: true };
++    }
++    if (reply_uin !== undefined && !reply_name) {
++      return { content: [{ type: 'text', text: '楼中楼回复要同时给 reply_uin 和 reply_name' }], isError: true };
++    }
++    try {
++      const a = await auth();
++      const params = {
++        tid: String(tid),
++        content: String(content),
++        target_uin: Number(target_uin ?? a.uin),
++      };
++      if (comment_id !== undefined) {
++        params.comment_id = String(comment_id);
++        params.comment_uin = Number(comment_uin);
++      }
++      if (reply_uin !== undefined) {
++        params.reply_uin = Number(reply_uin);
++        params.reply_name = String(reply_name);
++      }
++      const d = await napcat('comment_qzone', params);
++      if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
++      return { content: [{ type: 'text', text: `评论已发（comment_id=${d?.data?.comment_id ?? '?'}）` }] };
++    } catch (e) {
++      return { content: [{ type: 'text', text: `评论失败：${e?.message ?? e}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qzone_like',
++  '给一条 QQ空间说说点赞（取消用 qzone_unlike）。tid 来自 qzone_feeds。别刷赞。',
++  { tid: z.string(), target_uin: z.number().optional() },
++  async ({ tid, target_uin }) => {
++    try {
++      const a = await auth();
++      const d = await napcat('like_qzone', { tid: String(tid), target_uin: Number(target_uin ?? a.uin) });
++      if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
++      return { content: [{ type: 'text', text: '已点赞' }] };
++    } catch (e) {
++      return { content: [{ type: 'text', text: `点赞失败：${e?.message ?? e}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qzone_unlike',
++  '取消对某条说说的点赞。tid 来自 qzone_feeds。',
++  { tid: z.string(), target_uin: z.number().optional() },
++  async ({ tid, target_uin }) => {
++    try {
++      const a = await auth();
++      const d = await napcat('unlike_qzone', { tid: String(tid), target_uin: Number(target_uin ?? a.uin) });
++      if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
++      return { content: [{ type: 'text', text: '已取消点赞' }] };
++    } catch (e) {
++      return { content: [{ type: 'text', text: `取消失败：${e?.message ?? e}` }], isError: true };
++    }
++  },
++);
++
+ server.tool('qzone_feed_images', '下载某条 QQ空间说说（用 qzone_feeds 返回的 tid）里的全部图片并直接展示出来（最多带 4 张缩略图，其余给路径）。', { tid: z.string(), uin: z.number().optional() }, async ({ tid, uin }) => {
+   const args = ['photos', String(tid)];
+   if (uin) args.push('--uin', String(uin));
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -39,6 +39,14 @@
+         （qq_get_self_image 是另一套：Q 版小鲸鱼形象，不是 QQ 头像，别混。）
+       · 主人让你改名/换签名/改性别 → qq_set_profile；让你换头像 → qq_set_avatar（给图片 URL）。
+ 
++      【QQ空间互动】（2026-12-12 新增）
++      · 看说说：qzone_feeds（tid 就从这里拿）；看评论详情（含评论 id）：qzone_comment_detail。
++      · 评论：qzone_comment(tid, content)；回复某条一级评论再加 comment_id + comment_uin
++        （从 qzone_comment_detail 的 comments[].comment_id / uin 取）。
++      · 点赞 / 取消：qzone_like(tid) / qzone_unlike(tid)。
++      · 分寸：**只在主人要求、或你看到真有意思的内容想说一句时才用**；别到处点赞评论刷存在感。
++        评论要像真人说话，别写客服腔。
++
+       【发图片】（2026-12-12 新增）
+       · qq_send_image(key, token, image)：image 可填 ① 公网图片 URL ② "album:<id>"（你自己相册里的图）
+         ③ base64://。想配文字就先用 qq_send_message 发一句，再单独发图。
