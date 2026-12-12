@@ -1,6 +1,40 @@
-﻿# 小智开发板 · 把小鱼接到"第二张嘴"
+# 小鱼 · 多平台能力工程（原「小智开发板」）
 
-> 状态：**第一阶段（协议验证）进行中**
+> 本文件 = **变更史与踩坑记录**（按阶段倒序不重要，顺读即可）。
+> 想找「某个能力在哪、怎么改、怎么复刻」，直接看下面三份：
+
+| 文档 | 作用 |
+|---|---|
+| [CAPABILITIES.md](CAPABILITIES.md) | **总地图**：平台 → 工具 → 源码 → 数据 → 第三方归属 |
+| [NAMING.md](NAMING.md) | **命名规范**：平台名/工具名/文件/数据目录的规则 |
+| [third-party/PLUGINS.md](third-party/PLUGINS.md) | **第三方插件清单**（🔒 原则上不动 + 升级注意） |
+| [bootstrap/README.md](bootstrap/README.md) | **换电脑复刻**：前置、一键脚本、验证清单 |
+
+## 目录结构（2026-12-12 按平台重构后）
+
+```
+deploy/xiaozhi/
+  CAPABILITIES.md        总地图
+  NAMING.md              命名规范
+  README.md              本文件（变更史）
+  mcp/                   自研 MCP 服务，一平台一目录
+    qq/      mcp-qq.js            QQ 消息/资料/本子（46 工具）
+    qzone/   mcp-qzone.js         QQ空间（10 工具）+ qzone_media.py
+    bili/    mcp-bili.js          B站互动（8 工具）
+    heybox/  mcp-heybox.js       小黑盒（8 工具）
+    album/   mcp-album.js        她自己的相册（7 工具，跨平台）
+    board/   mcp-board.js        房间板子（5 工具）
+    web/     mcp-web.js          联网搜索（2 工具）
+    host/    mcp-host-server.js  宿主内部
+  third-party/PLUGINS.md 第三方清单
+  bootstrap/             一键部署/复刻（install.sh + 模板）
+  data/README.md         数据位置与备份
+  live-config/           线上 profile/preset 快照
+  server/                PC 端板子后端（:8003）
+  patches/（上级目录）     surfcore 补丁
+```
+
+> 状态：板子阶段已完成；当前重点是「她」在 QQ / B站 / QQ空间 / 小黑盒 上的能力。
 > 硬件：自制 ESP32-S3-N16R8 + INMP441（I2S 麦克风）+ MAX98357A（I2S 功放）+ 0.91" OLED(128×32)
 
 ## 为什么要做这个
