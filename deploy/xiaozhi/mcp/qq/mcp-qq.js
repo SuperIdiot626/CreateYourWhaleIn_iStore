@@ -701,7 +701,8 @@ server.tool(
       const lines = [`最近 ${n} 条消息里的拍一拍（共 ${pokes.length} 次，新的在后）：`];
       for (const p of pokes) lines.push(`· ${p.time} ${p.text}`);
       lines.push('');
-      lines.push('规则：私聊拍一拍没有自定义后缀；群聊才有「拍了拍我的××」（被拍的人设置）。');
+      lines.push('规则：QQ 拍一拍有两种下发形态——① 普通「戳了戳你」；② 对方设了拍一拍文案时，');
+      lines.push('整句在 action 里（如上例「拍了拍你的干瘪钱包，忍不住哭了」）；群聊额外带 suffix 字段。');
       return { content: [{ type: 'text', text: lines.join('\n') }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `查拍一拍失败：${error?.message ?? error}` }], isError: true };
