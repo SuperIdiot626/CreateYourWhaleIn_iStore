@@ -29,7 +29,7 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 项 | 内容 |
 |---|---|
 | MCP serverName | `qq` |
-| 工具数 | 50 |
+| 工具数 | 51 |
 | 源码 | [`mcp/qq/mcp-qq.js`](mcp/qq/mcp-qq.js) |
 | 部署 | `/root/.dsh/surfcore/src/mcp-qq.js` |
 | 依赖 | SnowLuma 网关（OneBot HTTP/WS）+ 桥接控制台 |

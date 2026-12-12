@@ -670,6 +670,45 @@ server.tool(
 );
 
 server.tool(
+  'qq_recent_pokes',
+  '看最近收到的**戳一戳 / 拍一拍**：谁戳了谁、动作、有没有后缀。' +
+    '注意 QQ 的规则：**私聊拍一拍不带自定义后缀**（固定「戳了戳你」），后缀只在群聊出现' +
+    '（「拍了拍我的××」，由被拍的人设置）。所以私聊里"看不到后缀"是正常现象，不是你瞎了。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    limit: z.number().optional().describe('向前翻多少条消息里找，默认 50'),
+  },
+  async ({ key, token, limit }) => {
+    try {
+      const n = Math.min(100, Math.max(1, Number(limit ?? 50)));
+      const data = await agentApi(`/api/socialV2/recent?key=${encodeURIComponent(key)}&limit=${n}&offset=0`, {
+        headers: { 'x-agent-token': token },
+      });
+      const msgs = Array.isArray(data?.messages) ? data.messages : [];
+      const pokes = msgs
+        .filter((m) => m && (m.kind === 'poke' || String(m.text || '').includes('[拍一拍]')))
+        .map((m) => ({
+          time: m.time ? new Date(m.time).toLocaleString('zh-CN', { hour12: false }) : '',
+          text: String(m.text || ''),
+          sender: m.sender || '',
+          targetIsSelf: !!m.poke?.targetIsSelf,
+        }));
+      if (!pokes.length) {
+        return { content: [{ type: 'text', text: `最近 ${n} 条消息里没有拍一拍。` }] };
+      }
+      const lines = [`最近 ${n} 条消息里的拍一拍（共 ${pokes.length} 次，新的在后）：`];
+      for (const p of pokes) lines.push(`· ${p.time} ${p.text}`);
+      lines.push('');
+      lines.push('规则：私聊拍一拍没有自定义后缀；群聊才有「拍了拍我的××」（被拍的人设置）。');
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `查拍一拍失败：${error?.message ?? error}` }], isError: true };
+    }
+  },
+);
+
+server.tool(
   'qq_social_state',
   '查看指定会话的二代仿真状态：WakeConfig、未读数、上次唤醒原因、上次发言时间等（只读）。',
   { key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'), token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）') },
