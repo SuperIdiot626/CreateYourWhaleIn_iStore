@@ -47,8 +47,9 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 表情包 | `qq_list_stickers` `qq_get_sticker_image` `qq_send_sticker` `qq_collect_sticker` `qq_sticker_note` |
 | 图片 | `qq_send_image` |
 | 自己的资料/头像 | `qq_my_profile` `qq_my_avatar` `qq_set_profile` `qq_set_avatar` `qq_get_self_image` |
-| 别人的资料/头像 | qq_profile（任意 QQ 资料） qq_avatar（任意 QQ 头像） |
-| 名片赞 | qq_like_profile（给好友点赞） qq_profile_likes（看收到的赞/谁赞的） |
+| 别人的资料/头像 | `qq_profile`（任意 QQ 资料） `qq_avatar`（任意 QQ 头像） |
+| 名片赞 | `qq_like_profile`（给好友点赞） `qq_profile_likes`（看收到的赞/谁赞的） |
+| 戳一戳/拍一拍 | `qq_recent_pokes`（谁戳了谁、动作、后缀） `qq_send_poke`（去戳别人） |
 | 本子（日记） | `qq_note_append` `qq_note_list` `qq_note_read` |
 | 记忆 | `qq_memory_append` `qq_memory_query` `qq_memory_remove` `qq_memory_clear` |
 | 黑话 | `qq_slang_query` `qq_slang_submit` |
