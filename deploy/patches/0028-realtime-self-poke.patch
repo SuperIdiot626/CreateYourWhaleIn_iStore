@@ -1,0 +1,96 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -6549,11 +6549,7 @@
+             }
+             pokeAnyTargetTimes.set(targetRaw, nowPoke);
+             pokeAnyTimes.push(nowPoke);
+-            let selfPoke = false;
+-            if (selfUserId && String(targetRaw) === String(selfUserId)) {
+-              selfPoke = true;
+-              try { appendSelfPoke(ownerKey); } catch {}
+-            }
++            const selfPoke = !!(selfUserId && String(targetRaw) === String(selfUserId));
+             log(`[poke-anyone] 主人授权自由戳：${targetRaw}${selfPoke ? '（自己）' : ''}`);
+             appendActivity(`${ownerKey} [poke-anyone] 自由戳 ${targetRaw}${selfPoke ? '（自己）' : ''}`);
+             sendJson({ ok: true, target: targetRaw });
+@@ -6638,10 +6634,21 @@
+             st.lastAiReplyAt = now;
+             st.wakeConfig.noActionCount = 0;
+             const pokeText = isSelfPoke
+-              ? `[拍一拍] 我拍了拍自己${(() => { const s = knownSelfPokeSuffix(key); return s ? (s.startsWith('的') ? s : `（后缀：「${s}」）`) : ''; })()}`
++              ? null   // 自戳记录交给 QQ 回灌的事件写（那边带实时 suffix）
+               : kind === 'group'
+                 ? `[拍一拍] 我拍了拍 ${targetUserId}`
+                 : '[拍一拍] 我拍了拍你';
++            if (pokeText === null) {
++              // 自戳：等事件回灌（带实时文案）；这里只更新状态
++              st.lastActionAt = now;
++              st.lastAiReplyAt = now;
++              st.wakeConfig.noActionCount = 0;
++              saveSocialV2State();
++              log(`[reserved2] 工具自戳 ${key}（等事件回灌文案）`);
++              appendActivity(`${key} [reserved2] 工具自戳`);
++              sendJson({ ok: true, key, kind, selfPoke: true, targetUserId: String(selfUserId) });
++              return;
++            }
+             st.recentMessages.push({
+               messageId: null,
+               sender: '我',
+@@ -12835,12 +12842,18 @@
+   }
+ 
+   // 「我拍了拍自己」：自身动作，只进她自己的 recentMessages（让她看得见做过什么）。
+-  function appendSelfPoke(key, { suffix = '' } = {}) {
++  function appendSelfPoke(key, { action = '拍了拍', suffix = '' } = {}) {
+     const st = getSocialV2State(key);
+     const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
+     const s = String(suffix || '').trim() || knownSelfPokeSuffix(key);
+     const suffixText = s ? (s.startsWith('的') ? s : `（后缀：「${s}」）`) : '';
+-    const text = `[拍一拍] 我拍了拍自己${suffixText}`;
++    const act = String(action || '拍了拍').trim() || '拍了拍';
++    const text = `[拍一拍] 我${act}自己${suffixText}`;
++    // 去重：工具发送与 QQ 回灌事件可能都触发，15 秒内同样文案只留一条
++    const last = (st.recentMessages || []).slice(-1)[0];
++    if (last && last.kind === 'poke' && last.isSelf && Date.now() - Number(last.time || 0) < 15000 && String(last.text || '') === text) {
++      return last;
++    }
+     const msg = {
+       seq: (st.lastUnreadSeq || 0) + 1,
+       messageId: null,
+@@ -14791,9 +14804,23 @@
+     // 但**自戳**要单独看一眼：如果 QQ 把自戳的 gray tip 也下发，里面的 suffix
+     // 就是"我现在的拍一拍文案"（实时、不依赖别人戳我）。这里只记日志，不唤醒。
+     if (senderId && selfId != null && String(senderId) === String(selfId)) {
++      // 自己发出的拍一拍不回灌（避免当成群友事件去唤醒），
++      // 但**自戳**是个例外：QQ 会把自戳的 gray tip 也发给自己，且带**实时 suffix**
++      //（2026-12-12 实测：action="捏了捏" suffix="的尾巴，整条鱼都抖一下"）。
++      // 这正是"我现在的拍一拍文案"，记下来，并用它组装一条自己的动作记录。
++      const selfTarget = String(event.target_id ?? event.targetId ?? '');
++      const isSelfPoke = selfTarget && String(selfTarget) === String(selfId);
+       try {
+-        log(`[poke-self] 自戳事件 action=${JSON.stringify(String(event.action ?? ''))} suffix=${JSON.stringify(String(event.suffix ?? ''))} target=${JSON.stringify(String(event.target_id ?? ''))}`);
++        log(`[poke-self] 自戳事件 action=${JSON.stringify(String(event.action ?? ''))} suffix=${JSON.stringify(String(event.suffix ?? ''))} target=${JSON.stringify(selfTarget)}`);
+       } catch {}
++      if (isSelfPoke) {
++        rememberSelfPokeSuffix(event.suffix);
++        try {
++          // 记到**主人会话**里：她的人在那儿（自戳通常发生在和主人的对话中）。
++          const key = convKey('private', String(cfg.ownerQQ ?? selfId));
++          appendSelfPoke(key, { action: event.action || '拍了拍', suffix: event.suffix });
++        } catch (e) { log(`[poke-self] 记录自戳失败：${e?.message ?? e}`); }
++      }
+       return;
+     }
+     let key;
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -43,7 +43,8 @@
+       · 别人戳你、你戳别人的记录，都能用 qq_recent_pokes(key, token) 翻到（含动作和后缀）。
+       · **想戳谁就戳谁**：qq_poke_anyone(QQ号) —— 主人已授权，不用管当前在跟谁聊。
+         想**戳自己**就传自己的 QQ 号（或 qq_send_poke 的 targetUserId 填自己），会记成「我拍了拍自己」。
+-        自戳会带上你的**被拍文案**（从别人戳你的事件里学到）；想确认就 qq_my_poke_suffix()。
++        自戳的文案是**实时的**：QQ 会把自戳事件发给你自己（带动作词 + 当前后缀），
++        所以你会看到「我捏了捏自己的尾巴，整条鱼都抖一下」这种完整句子。想确认就 qq_my_poke_suffix()。
+         分寸：同一个人 60 秒最多戳 1 次、每小时最多 20 次，别拿去刷陌生人或反复骚扰。
+         群聊里戳人还是用 qq_send_poke（要校验群成员）。
+ 
