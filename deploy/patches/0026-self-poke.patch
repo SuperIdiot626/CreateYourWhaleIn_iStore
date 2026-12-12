@@ -1,0 +1,104 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -6549,8 +6549,13 @@
+             }
+             pokeAnyTargetTimes.set(targetRaw, nowPoke);
+             pokeAnyTimes.push(nowPoke);
+-            log(`[poke-anyone] 主人授权自由戳：${targetRaw}`);
+-            appendActivity(`${ownerKey} [poke-anyone] 自由戳 ${targetRaw}`);
++            let selfPoke = false;
++            if (selfUserId && String(targetRaw) === String(selfUserId)) {
++              selfPoke = true;
++              try { appendSelfPoke(ownerKey); } catch {}
++            }
++            log(`[poke-anyone] 主人授权自由戳：${targetRaw}${selfPoke ? '（自己）' : ''}`);
++            appendActivity(`${ownerKey} [poke-anyone] 自由戳 ${targetRaw}${selfPoke ? '（自己）' : ''}`);
+             sendJson({ ok: true, target: targetRaw });
+           } catch (error) {
+             log(`[poke-anyone] 自由戳失败 ${targetRaw}: ${error?.message ?? error}`);
+@@ -6619,8 +6624,12 @@
+               blocked.statusCode = 403;
+               throw blocked;
+             }
++            const isSelfPoke = targetUserId && selfUserId && String(targetUserId) === String(selfUserId);
+             if (kind === 'group') {
+               await bot.raw('group_poke', { group_id: id, user_id: Number(targetUserId) });
++            } else if (isSelfPoke) {
++              // 戳自己：私聊里 send_poke 会把 target 当"对方"，必须显式发给自己的号
++              await bot.raw('send_poke', { user_id: Number(selfUserId) });
+             } else {
+               // 私聊拍一拍：send_poke 自动路由到当前私聊对象
+               await bot.raw('send_poke', { user_id: id });
+@@ -6628,9 +6637,11 @@
+             st.lastActionAt = now;
+             st.lastAiReplyAt = now;
+             st.wakeConfig.noActionCount = 0;
+-            const pokeText = kind === 'group'
+-              ? `[拍一拍] 我拍了拍 ${targetUserId}`
+-              : '[拍一拍] 我拍了拍你';
++            const pokeText = isSelfPoke
++              ? '[拍一拍] 我拍了拍自己'
++              : kind === 'group'
++                ? `[拍一拍] 我拍了拍 ${targetUserId}`
++                : '[拍一拍] 我拍了拍你';
+             st.recentMessages.push({
+               messageId: null,
+               sender: '我',
+@@ -6646,7 +6657,7 @@
+               hasMedia: false,
+               forwardIds: [],
+               hasForward: false,
+-              poke: { targetId: targetUserId || String(id), targetIsSelf: false, groupId: kind === 'group' ? String(id) : null },
++              poke: { targetId: targetUserId || String(id), targetIsSelf: false, selfPoke: !!isSelfPoke, groupId: kind === 'group' ? String(id) : null },
+               time: Date.now()
+             });
+             const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
+@@ -12796,6 +12807,38 @@
+     saveSocialV2State();
+     return msg;
+   }
++
++  // 「我拍了拍自己」：自身动作，只进她自己的 recentMessages（让她看得见做过什么）。
++  function appendSelfPoke(key, { suffix = '' } = {}) {
++    const st = getSocialV2State(key);
++    const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
++    const text = `[拍一拍] 我拍了拍自己${suffix ? `（后缀：「${String(suffix)}」）` : ''}`;
++    const msg = {
++      seq: (st.lastUnreadSeq || 0) + 1,
++      messageId: null,
++      sender: '我',
++      userId: selfUserId || null,
++      text,
++      plain: text,
++      tail: text,
++      kind: 'poke',
++      quoteTargetIsSelf: false,
++      isOwner: true,
++      ownerLabel: '我',
++      isSelf: true,
++      media: [],
++      hasMedia: false,
++      forwardIds: [],
++      hasForward: false,
++      poke: { targetId: selfUserId || null, targetIsSelf: false, selfPoke: true },
++      time: Date.now()
++    };
++    st.lastUnreadSeq = msg.seq;
++    st.recentMessages.push(msg);
++    if (st.recentMessages.length > recentLimit) st.recentMessages.splice(0, st.recentMessages.length - recentLimit);
++    saveSocialV2State();
++    return msg;
++  }
+ 
+   function recordSentMessagesV2(key, messages) {
+     const st = getSocialV2State(key);
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -42,6 +42,7 @@
+       【戳一戳 / 拍一拍】（2026-12-12 新增）
+       · 别人戳你、你戳别人的记录，都能用 qq_recent_pokes(key, token) 翻到（含动作和后缀）。
+       · **想戳谁就戳谁**：qq_poke_anyone(QQ号) —— 主人已授权，不用管当前在跟谁聊。
++        想**戳自己**就传自己的 QQ 号（或 qq_send_poke 的 targetUserId 填自己），会记成「我拍了拍自己」。
+         分寸：同一个人 60 秒最多戳 1 次、每小时最多 20 次，别拿去刷陌生人或反复骚扰。
+         群聊里戳人还是用 qq_send_poke（要校验群成员）。
+ 

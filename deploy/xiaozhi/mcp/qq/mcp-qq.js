@@ -897,7 +897,7 @@ if (cfg.socialV2?.tools?.sendPoke !== false) {
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-      targetUserId: z.union([z.number(), z.string()]).optional().describe('要拍的群友 QQ 号（群聊必填；私聊可选）')
+      targetUserId: z.union([z.number(), z.string()]).optional().describe('要拍的人 QQ 号（群聊必填；私聊传自己的号=戳自己）')
     },
     async ({ key, token, targetUserId }) => {
       try {
@@ -919,7 +919,7 @@ server.tool(
   'qq_poke_anyone',
   '**想戳谁就戳谁**：给任意 QQ 号发一个私聊拍一拍（不受"当前会话"限制）。' +
     '主人已授权，但有分寸：同一人 60 秒只能戳 1 次、每小时最多 20 次，别拿去刷陌生人。' +
-    '群聊戳人请用 qq_send_poke（要校验群成员）。',
+    '群聊戳人请用 qq_send_poke（要校验群成员）；想戳自己就传自己的 QQ 号。',
   { user_qq: z.number().int().positive().describe('想戳的人的 QQ 号') },
   async ({ user_qq }) => {
     try {
