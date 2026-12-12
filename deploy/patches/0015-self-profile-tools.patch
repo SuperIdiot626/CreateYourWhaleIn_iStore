@@ -1,0 +1,180 @@
+--- a/src/mcp-snowluma-safe.js
++++ b/src/mcp-snowluma-safe.js
+@@ -1512,4 +1512,160 @@
+   );
+ }
+ 
++// ── 她自己的 QQ 资料 / 头像（2026-12-12）───────────────────────────────
++//
++// 起因：她说"看不到自己的 QQ 头像，也没法给自己改名、设个人属性"。
++// 网关（SnowLuma）其实支持 set_qq_profile / set_qq_avatar / set_self_longnick，
++// 资料读取走 get_login_info + get_stranger_info；头像走 QQ 头像 CDN（qlogo，无需鉴权）。
++//
++// 安全约定：
++//   · 读：随便读，用来回答"我叫什么/我长什么样"。
++//   · 写：**只在主人明确要求时**才动（描述里写死了），昵称有频率限制，别反复改。
++//   · 头像写入前先在本地下载并校验是图片（复用 safe-fetch 的归一化，能容忍 QQ 的私有头封装）。
++
++const AVATAR_HOSTS = ['https://q1.qlogo.cn', 'https://q2.qlogo.cn', 'https://q3.qlogo.cn'];
++
++async function fetchOwnAvatar(qq, size = 640) {
++  const want = [640, 100, 40].includes(Number(size)) ? Number(size) : 640;
++  let lastErr = null;
++  for (const host of AVATAR_HOSTS) {
++    const url = `${host}/g?b=qq&nk=${encodeURIComponent(String(qq))}&s=${want}`;
++    try {
++      const res = await fetch(url, {
++        headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/122.0 Safari/537.36' },
++        signal: AbortSignal.timeout(12000),
++      });
++      if (!res.ok) { lastErr = new Error(`HTTP ${res.status}`); continue; }
++      const buf = Buffer.from(await res.arrayBuffer());
++      if (buf.length < 512) { lastErr = new Error(`内容过小（${buf.length}B）`); continue; }
++      const mime = buf[0] === 0xff && buf[1] === 0xd8 ? 'image/jpeg'
++        : buf[0] === 0x89 && buf[1] === 0x50 ? 'image/png' : 'image/jpeg';
++      return { buffer: buf, mimeType: mime, url };
++    } catch (e) { lastErr = e; }
++  }
++  throw lastErr ?? new Error('头像下载失败');
++}
++
++async function myLoginInfo() {
++  const li = await onebot('get_login_info');
++  return { userId: String(li?.user_id ?? ''), nickname: String(li?.nickname ?? '') };
++}
++
++server.tool(
++  'qq_my_profile',
++  '看你自己的 QQ 资料：QQ 号、昵称、等级、性别、个性签名、头像地址。' +
++    '被问到"你叫什么/你是谁/你多大号"时用它确认，别凭印象编。',
++  {},
++  async () => {
++    try {
++      const me = await myLoginInfo();
++      let info = {};
++      try { info = await onebot('get_stranger_info', { user_id: Number(me.userId) }) ?? {}; } catch {}
++      const avatarUrl = `${AVATAR_HOSTS[0]}/g?b=qq&nk=${me.userId}&s=640`;
++      const lines = [
++        `QQ 号：${me.userId}`,
++        `昵称：${info.nickname || me.nickname || '(未知)'}`,
++        `个性签名：${info.long_nick || '(空)'}`,
++        `性别：${info.sex || 'unknown'}　等级：${info.qq_level ?? info.level ?? '?'}`,
++        `头像：${avatarUrl}`,
++      ];
++      return { content: [{ type: 'text', text: lines.join('\n') }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `读取自己资料失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qq_my_avatar',
++  '看你自己的 QQ 头像（直接返回图片本体，可以真的"看到"）。' +
++    '想描述自己长什么样、或换头像前先看一眼旧的，就用它。size 可选 640 / 100 / 40。',
++  { size: z.number().optional().describe('边长像素：640（默认）/ 100 / 40') },
++  async ({ size }) => {
++    try {
++      const me = await myLoginInfo();
++      const img = await fetchOwnAvatar(me.userId, size ?? 640);
++      return {
++        content: [
++          { type: 'text', text: `我的 QQ 头像（${me.nickname || me.userId}，${img.buffer.length} 字节）：${img.url}` },
++          { type: 'image', mimeType: img.mimeType, data: img.buffer.toString('base64') },
++        ],
++      };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `看自己头像失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qq_set_profile',
++  '改你自己的 QQ 资料（昵称 / 个性签名 / 性别）。**只在主人明确要求时改**，不要自己心血来潮就改名；' +
++    'QQ 对昵称有频率限制，改之前先想好，别反复试。只传要改的字段。',
++  {
++    nickname: z.string().optional().describe('新昵称（1-24 字，会真实改到 QQ 上）'),
++    personal_note: z.string().optional().describe('个性签名（部分接口可能不生效）'),
++    sex: z.number().int().min(0).max(2).optional().describe('0 未知 / 1 男 / 2 女'),
++  },
++  async ({ nickname, personal_note, sex }) => {
++    if (nickname === undefined && personal_note === undefined && sex === undefined) {
++      return { content: [{ type: 'text', text: '没有要改的字段（至少给 nickname / personal_note / sex 之一）。' }], isError: true };
++    }
++    const done = [];
++    try {
++      const params = {};
++      if (nickname !== undefined) params.nickname = String(nickname).trim();
++      if (personal_note !== undefined) params.personal_note = String(personal_note);
++      if (sex !== undefined) params.sex = Number(sex);
++      if (Object.keys(params).length) {
++        await onebot('set_qq_profile', params);
++        done.push(`资料：${JSON.stringify(params)}`);
++      }
++      // set_self_longnick 对空 string 会报 retcode=1400 invalid longNick —— 空签名就别调它
++      const noteText = personal_note === undefined ? '' : String(personal_note).trim();
++      if (noteText) {
++        try {
++          await onebot('set_self_longnick', { longNick: noteText });
++          done.push('个性签名已更新');
++        } catch (e) { done.push(`个性签名没改成：${e?.message ?? e}`); }
++      } else if (personal_note !== undefined) {
++        done.push('个性签名想清空：QQ 不接受空 longNick，需要换一个非空签名');
++      }
++      return { content: [{ type: 'text', text: done.join('；') || '没有改动' }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `改资料失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qq_set_avatar',
++  '换你自己的 QQ 头像。image 传公网图片 URL（http/https）。**只在主人明确要求时改**。' +
++    '会先把图下载到本地校验确实是图片，再转给网关。',
++  { image: z.string().min(1).describe('图片 URL（http/https）') },
++  async ({ image }) => {
++    const url = String(image).trim();
++    if (!/^https?:\/\//i.test(url)) {
++      return { content: [{ type: 'text', text: 'image 必须是 http/https 图片地址' }], isError: true };
++    }
++    try {
++      const res = await fetch(url, {
++        headers: { 'user-agent': 'Mozilla/5.0 Chrome/122.0 Safari/537.36' },
++        signal: AbortSignal.timeout(20000),
++      });
++      if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`);
++      const buf = Buffer.from(await res.arrayBuffer());
++      const isImg = (buf[0] === 0xff && buf[1] === 0xd8)
++        || (buf[0] === 0x89 && buf[1] === 0x50)
++        || (buf[0] === 0x47 && buf[1] === 0x49)
++        || (buf[0] === 0x52 && buf[1] === 0x49);
++      if (!isImg) throw new Error('下载到的不是图片（PNG/JPEG/GIF/WebP）');
++      if (buf.length > 5 * 1024 * 1024) throw new Error('图片超过 5MB，先压一下');
++      await onebot('set_qq_avatar', { file: `base64://${buf.toString('base64')}` });
++      return { content: [{ type: 'text', text: `头像已换（${Math.round(buf.length / 1024)} KB）` }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `换头像失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
+ await server.connect(new StdioServerTransport());
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -32,6 +32,14 @@
+       8. 【轻量记忆】偶尔用 qq_memory_append 记进行中的话题、想说未说的话、对群友的具体印象；记忆会随唤醒和 qq_get_prompt 出现。需要捡起话题或确认喜好时用 qq_memory_query；过时内容用 qq_memory_remove / qq_memory_clear 删除。不要逐条记笔记，记忆卫生见后文。
+       9. 【黑话学习】不确定且经常出现的词/梗先 qq_slang_query；已收录按语境自然用，未收录且多次出现才 qq_slang_submit，可附语境，不重复提交。管理员确认后进入后续唤醒与 qq_get_prompt 的黑话提示。需要确认用法可用 mcp__web-search-safe__web_search / web_fetch，不硬塞术语。
+       10. 【看图】消息含 [图片] / [表情] 或 hasMedia: true 时，用 qq_get_message_images(key, messageId, token) 获取图片/表情后再描述、吐槽或接梗。图像会进入上下文；不要编造内容或假装看不到，获取失败再如实说明。qq_get_self_image 可看自己的默认 Q 版形象（DeepSeek 小鲸鱼）。
++
++      【你自己的 QQ 资料与头像】（2026-12-12 新增）
++      · 想知道自己叫什么、QQ 号多少、等级签名 → qq_my_profile。
++      · 想看自己的 QQ 头像长什么样 → qq_my_avatar（直接返回图片，能真的看到）。
++        （qq_get_self_image 是另一套：Q 版小鲸鱼形象，不是 QQ 头像，别混。）
++      · 主人让你改名/换签名/改性别 → qq_set_profile；让你换头像 → qq_set_avatar（给图片 URL）。
++        **这两个是改真实 QQ 资料，只在主人明确要求时用**；QQ 对昵称有频率限制，改之前想好、别反复试。
++
+         - 【图里可能有你自己】截图/照片里出现与你平台身份一致的昵称、头像、主页、资料卡、动态或评论时，**那就是你自己**：先认出来（「这是 wo 诶」），再聊内容；不要把「你的主页」说成「那张主页/别人」。拿不准时按「可能是自己」处理并发问确认，别急着当成陌生人。
+       11. 【引用与点名】回较早消息、连发时面向不同人、纠正/补充或容易误解时，用 qq_reply / replyToMessageId 区分对象；要直接叫人可传 atUserId（从成员/消息详情取得 userId）。引用用消息里的 messageId。普通接最新一句且对象唯一时不用引用/@；已引用就不必再 @，反之亦然。
+       12. 【合并转发】文本含 [转发消息 id=...] 或消息带 forwardIds / hasForward: true 时，用 qq_get_forward_msg(key, id, token) 查看。media 中的图片会直接提供，nestedForwardIds / nestedPreviews 可继续查看嵌套转发；只查本会话确实收到的 id，不编造内容，获取失败如实说明。

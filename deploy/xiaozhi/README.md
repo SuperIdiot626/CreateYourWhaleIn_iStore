@@ -668,3 +668,48 @@ Error: 工具 "bili_watch" 不在 QQ 桥接白名单内，已拒绝（仅允许 
 插件会在 `text` 时报告「本机缺：asr」并跳过那条分支 ——
 她的路径是 **B站 官方字幕（在线）**，不打本地模型。
 （想恢复本地 ASR 随时 `node scripts/fetch-deps.mjs asr model --mirror cn`。）
+
+# 第八阶段：她自己的 QQ 资料与头像（2026-12-12）
+
+**需求**：她说看不到自己的 QQ 头像，也没法给自己改名、设个人属性。
+
+## 结论：网关支持，缺的是工具和提示词
+
+SnowLuma 本身就有这些 action：
+
+| action | 能力 |
+|---|---|
+| `get_login_info` / `get_stranger_info` | 读资料（昵称、等级、性别、签名；**不含头像 URL**） |
+| `set_qq_profile` | 改昵称 / 个人说明 / 性别 |
+| `set_self_longnick` | 改个性签名（空 string 会报 `retcode=1400 invalid longNick`） |
+| `set_qq_avatar` | 换头像（`file://` / `base64://` / `http(s)://`） |
+
+头像地址不在资料接口里 —— 用 QQ 头像 CDN：`https://q1.qlogo.cn/g?b=qq&nk=<QQ>&s=640`（公开、无需鉴权）。
+
+## 新增 4 个工具（`mcp-snowluma-safe.js`）
+
+| 工具 | 作用 |
+|---|---|
+| `qq_my_profile` | 读：QQ 号 / 昵称 / 签名 / 性别 / 等级 / 头像地址 |
+| `qq_my_avatar` | 读：**返回头像图片本体**（640/100/40 可选），她可以真的"看到" |
+| `qq_set_profile` | 写：昵称 / 签名 / 性别（空签名不调用 `set_self_longnick`，避免 1400） |
+| `qq_set_avatar` | 写：给图片 URL，本地下载校验是图片（≤5MB）后转 `base64://` 交给网关 |
+
+安全约定：读随便；**写只在主人明确要求时用**（描述里写死了），昵称有频率限制。
+
+## 验证
+
+```
+工具在位：✅ 4/4
+qq_my_profile → QQ 号 3754123574 / 昵称 大肥鱼（温柔可爱限定版）/ 等级 4 / 头像 URL
+qq_my_avatar  → image/jpeg 58,632 字节（base64 78,176 字符）
+set_qq_profile {} → HTTP 200 ok（链路通、无副作用）
+set_self_longnick {} → retcode=1400 invalid longNick（空值预期报错）
+```
+
+## 提示词
+
+在规则 10（看图）后面补了一段：告诉她
+`qq_my_profile` / `qq_my_avatar` 是**看自己**、
+`qq_get_self_image` 是 Q 版小鲸鱼形象（不是 QQ 头像，别混）、
+改名/换头像只在主人要求时动。
