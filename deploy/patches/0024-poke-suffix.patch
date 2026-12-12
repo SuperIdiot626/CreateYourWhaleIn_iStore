@@ -23,7 +23,7 @@
 +    // 判据：含「的」或长度明显超过一个动作词。
 +    const rendered = /的/.test(actionText) || actionText.length > 8;
 +    if (rendered && !isGroupPoke && senderId) {
-+      actionText = actionText.split(String(senderId)).join('你');
++      actionText = actionText.split(String(senderId)).join('你').replace(/\s+的/g, '的').replace(/\s{2,}/g, ' ').trim();
 +    }
 +    const suffixText = suffix ? `（后缀：「${String(suffix)}」）` : '';
 +    const text = rendered
