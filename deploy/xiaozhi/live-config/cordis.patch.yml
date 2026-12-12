@@ -111,3 +111,13 @@
         args:
           - '/root/.dsh/surfcore/src/mcp-heybox.js'
         toolCallTimeoutMs: 40000
+    # 她自己的相册/收藏（2026-12-12）
+    - id: mcp-album
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: album
+        transport: stdio
+        command: '/usr/local/bin/node'
+        args:
+          - '/root/.dsh/surfcore/src/mcp-fish-album.js'
+        toolCallTimeoutMs: 40000

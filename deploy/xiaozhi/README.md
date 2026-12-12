@@ -713,3 +713,77 @@ set_self_longnick {} → retcode=1400 invalid longNick（空值预期报错）
 `qq_my_profile` / `qq_my_avatar` 是**看自己**、
 `qq_get_self_image` 是 Q 版小鲸鱼形象（不是 QQ 头像，别混）、
 改名/换头像只在主人要求时动。
+
+# 第九阶段：签名"报错但实际成功" + 她自己的相册（2026-12-12）
+
+## A. `set longnick` 回 `OIDB error 999`，但签名其实改了
+
+**现象**：她改签名，网关回
+
+```
+retcode=100 OIDB error 999 on 0x112a_2: set longnick Fail
+```
+
+但 QQ 里签名**确实变了**。她因此以为失败、可能反复重试（还会撞上频率限制）。
+
+**根因**：QQ 的 OIDB 命令（`0x112a_2`）返回包被网关解析成失败，但服务端其实已落库 ——
+典型的"回执与实际状态不一致"。**以回执为准不可靠，必须回读。**
+
+**修法**：`qq_set_profile` 改成「写完回读校验」：
+
+1. 调用 `set_qq_profile` / `set_self_longnick`，**失败不当失败处理**，先记下回执；
+2. 等 1.2 秒，用 `get_stranger_info` 读回 `nickname` / `long_nick`；
+3. 以**回读结果**判定成败；网关报错但回读一致时，输出
+   「已改为「…」（网关报错但回读确认已生效）」并把原始回执附在下面供排查。
+
+**实测**（用当前签名幂等重设一次）：
+
+```
+网关回执：retcode=100 OIDB error 999 ... set longnick Fail
+回读结果：个性签名 = 想亲眼看看这个世界
+→ 工具判定：已改为「想亲眼看看这个世界」（网关报错但回读确认已生效）
+```
+
+## B. 她自己的相册（`mcp-fish-album.js`）
+
+**需求**：她想要自己的收藏夹 —— 从 QQ / B站 / 空间 / 网页把图存进"自己家"，以后能翻能搜。
+
+**市面调研**（都不合适）：
+
+| 项目 | 为什么不是 |
+|---|---|
+| `dsh-gallery` | 是**产出物画廊**（agent 干活时实时看产出），不是收藏夹 |
+| `dsh-photo-picker` | 是**本地照片筛选工作台**（scan/dedupe/triage/export），不做跨软件收藏与长期检索 |
+
+结论：**自建**。存储在本机 `/root/.dsh/fish-album/`：
+
+```
+files/<id>.<ext>    原图（走 safe-fetch：SSRF 防护 + 图片魔数校验/私有头归一化）
+thumbs/<id>.jpg     800px 缩略图（ffmpeg 生成，给模型看省 token）
+index.json          id / 来源 / 备注 / 标签 / 本地时间 / 字节 / URL
+```
+
+7 个工具：
+
+| 工具 | 作用 |
+|---|---|
+| `album_save(url, note, tags, source)` | 存网图 |
+| `album_save_from_message(key, token, messageId, note, tags)` | 存 QQ 消息里的图（走桥接 `/api/images/message`） |
+| `album_list(tag?, q?, limit?)` | 翻/搜 |
+| `album_get(id, size?)` | 看图（默认缩略图，`full` 原图） |
+| `album_tag(id, note?, tags?)` | 改备注/标签 |
+| `album_delete(id)` | 删 |
+| `album_stats()` | 规模与标签统计 |
+
+接线：profile 注册 `mcp-album`（serverName: album）+ 白名单放行 `mcp__album__` + 提示词里写"存什么、怎么写备注"。
+
+**实测**：
+
+```
+album_save(QQ头像) → 已存进相册（共 1 张）57 KB，缩略图已生成
+album_list / album_stats → 正常
+album_save(100px) → 时间 2026-12-12 09:28:03（本地时间，已修正 UTC 偏差）
+album_delete(测试条目) → 剩 1 张
+```
+
+> 首张收藏：她自己的 QQ 头像（备注「我自己的头像，存一张留着」）。

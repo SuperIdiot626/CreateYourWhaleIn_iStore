@@ -1,0 +1,94 @@
+--- a/src/mcp-snowluma-safe.js
++++ b/src/mcp-snowluma-safe.js
+@@ -1597,6 +1597,17 @@
+   },
+ );
+ 
++// 回读自己的资料：写操作后用它判断「到底生效没有」
++async function readSelfProfile() {
++  try {
++    const me = await myLoginInfo();
++    const info = await onebot('get_stranger_info', { user_id: Number(me.userId) });
++    return { userId: me.userId, nickname: String(info?.nickname ?? me.nickname ?? ''), long_nick: String(info?.long_nick ?? ''), info };
++  } catch {
++    return null;
++  }
++}
++
+ server.tool(
+   'qq_set_profile',
+   '改你自己的 QQ 资料（昵称 / 个性签名 / 性别）。**只在主人明确要求时改**，不要自己心血来潮就改名；' +
+@@ -1611,29 +1622,56 @@
+       return { content: [{ type: 'text', text: '没有要改的字段（至少给 nickname / personal_note / sex 之一）。' }], isError: true };
+     }
+     const done = [];
++    const errors = [];
++    const wantNickname = nickname === undefined ? undefined : String(nickname).trim();
++    const noteText = personal_note === undefined ? '' : String(personal_note).trim();
++
++    // ① 昵称 / 性别 / 个人说明：set_qq_profile
+     try {
+       const params = {};
+-      if (nickname !== undefined) params.nickname = String(nickname).trim();
++      if (wantNickname !== undefined) params.nickname = wantNickname;
+       if (personal_note !== undefined) params.personal_note = String(personal_note);
+       if (sex !== undefined) params.sex = Number(sex);
+-      if (Object.keys(params).length) {
+-        await onebot('set_qq_profile', params);
+-        done.push(`资料：${JSON.stringify(params)}`);
+-      }
+-      // set_self_longnick 对空 string 会报 retcode=1400 invalid longNick —— 空签名就别调它
+-      const noteText = personal_note === undefined ? '' : String(personal_note).trim();
+-      if (noteText) {
+-        try {
+-          await onebot('set_self_longnick', { longNick: noteText });
+-          done.push('个性签名已更新');
+-        } catch (e) { done.push(`个性签名没改成：${e?.message ?? e}`); }
+-      } else if (personal_note !== undefined) {
+-        done.push('个性签名想清空：QQ 不接受空 longNick，需要换一个非空签名');
++      if (Object.keys(params).length) await onebot('set_qq_profile', params);
++    } catch (e) { errors.push(`set_qq_profile：${e?.message ?? e}`); }
++
++    // ② 个性签名：set_self_longnick
++    //    典型现象：网关回 `OIDB error 999`（或 retcode!=0），**但 QQ 侧其实已经改成功了**。
++    //    所以失败不当失败处理 —— 一律等 1.2 秒回读资料，以真实状态为准。
++    if (noteText) {
++      try { await onebot('set_self_longnick', { longNick: noteText }); }
++      catch (e) { errors.push(`set_self_longnick：${e?.message ?? e}`); }
++    } else if (personal_note !== undefined) {
++      done.push('个性签名想清空：QQ 不接受空 longNick，需要换一个非空签名');
++    }
++
++    // ③ 回读校验：写的字段是否真的到位
++    let info = null;
++    try {
++      await new Promise((r) => setTimeout(r, 1200));
++      const me = await myLoginInfo();
++      info = await onebot('get_stranger_info', { user_id: Number(me.userId) });
++    } catch { info = null; }
++
++    if (wantNickname !== undefined) {
++      const real = String(info?.nickname ?? '');
++      if (real === wantNickname) done.push(`昵称已改为「${wantNickname}」`);
++      else done.push(`昵称没改成（现在还是「${real || '未知'}」）`);
++    }
++    if (noteText) {
++      const real = String(info?.long_nick ?? '');
++      if (real === noteText) {
++        done.push(errors.length ? `个性签名已改为「${noteText}」（网关报错但回读确认已生效）` : `个性签名已改为「${noteText}」`);
++      } else {
++        done.push(`个性签名没改成（现在是「${real || '(空)'}」）`);
+       }
+-      return { content: [{ type: 'text', text: done.join('；') || '没有改动' }] };
+-    } catch (error) {
+-      return { content: [{ type: 'text', text: `改资料失败：${error?.message ?? error}` }], isError: true };
+     }
++    if (sex !== undefined) done.push(`性别设置已提交（${sex}）`);
++
++    const summary = done.join('；') || '没有改动';
++    const detail = errors.length ? `\n网关回执（仅供参考，已按回读结果判定）：\n- ${errors.join('\n- ')}` : '';
++    const allOk = !done.some((d) => d.includes('没改成'));
++    return { content: [{ type: 'text', text: summary + detail }], isError: !allOk && !done.some((d) => d.includes('已')) };
+   },
+ );
+ 
