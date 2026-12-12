@@ -873,3 +873,47 @@ album_delete(测试条目) → 剩 1 张
 ## 提示词
 
 加了一段「QQ空间互动」：什么时候用、怎么回复、**分寸要求**（只在主人要求或真有意思时说一句，别刷存在感、别写客服腔）。
+
+# 第十二阶段：空间评论「该条内容已被删除」—— 是 target_uin 传错（2026-12-12）
+
+**现象**：她评论两条说说都报
+
+```
+qzone comment failed: code=-10052 该条内容已被删除
+```
+
+她用的 tid（`fb7f4d40c5f82f5ff41e0b00` 等）**其实是对的** —— 网关 `get_qzone_msg_list`
+（带 `target_uin`）返回的就是同一批 tid。
+
+## 根因：评论好友的说说必须带 `target_uin`（说说主人）
+
+QQ空间接口在**详情 / 评论 / 点赞**时都要 `target_uin`。不带就默认成"自己空间"，
+于是去她的空间里找这条 tid —— 当然找不到，回 `-8/-10052 已删除`。
+
+实测对比（同一条 tid）：
+
+```
+不带 target_uin          → failed code=-8 「原文已经被删除」
+带 target_uin=1078820859 → ok，内容正常返回
+```
+
+两个具体 bug：
+1. `qzone_comment_detail` 把参数名写成 `uin`（网关要 `target_uin`）→ 永远被忽略
+2. `qzone_comment` / `qzone_like` / `qzone_unlike` 默认 `target_uin = 自己` → 评论好友说说必失败
+
+## 修法：tid → owner 自动推断
+
+- 新增持久化缓存 `state/qzone-tid-owner.json`：`qzone_feeds` / 详情成功时记住 `tid → 说说主人`
+- 评论 / 点赞 / 详情解析顺序：**显式 target_uin > tid 缓存 > 配置 ownerQQ > 自己**
+- `qzone_feeds` 返回里加 `ownerUin`，方便排查
+- 失败时把诊断提示带进错误文案（"这条可能不是你空间里的说说，带 target_uin 再试"）
+
+## 实测
+
+```
+① qzone_feeds(uin=1078820859) → tid=fb7f4d40… ownerUin=1078820859（缓存建立）
+② qzone_comment_detail({tid}) 只传 tid → ✅ target_uin 自动=1078820859
+③ qzone_like({tid}) 只传 tid → ✅；qzone_unlike → ✅（已还原）
+```
+
+评论与点赞走的是同一套 owner 解析，因此评论路径同样修复。

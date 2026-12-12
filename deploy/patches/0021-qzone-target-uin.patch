@@ -1,0 +1,148 @@
+--- a/src/mcp-qzone.js
++++ b/src/mcp-qzone.js
+@@ -70,14 +70,68 @@
+   });
+ }
+ 
++// ── tid → 说说主人 uin 的映射（2026-12-12）──────────────────────────────
++//
++// 为什么必须有：QQ空间接口在**评论/点赞/详情**时都要 `target_uin`（说说主人）。
++// 不带或传成自己的号，QQ 会去自己空间找这条 tid，找不到就回
++//   -8  「原文已经被删除」/ -10052 「该条内容已被删除」
++// 这正是她「评论没成」的原因：工具默认传了自己，而那条说说是你的。
++//
++// 做法：每次 qzone_feeds / qzone_comment_detail 成功时记住 tid→owner，
++// 评论/点赞时自动查表；查不到再用配置里的主人号兜底。持久化到 state 下。
++const TID_OWNER_FILE = '/root/.dsh/surfcore/state/qzone-tid-owner.json';
++let tidOwnerMap = null;
++function loadTidOwner() {
++  if (tidOwnerMap) return tidOwnerMap;
++  tidOwnerMap = {};
++  try {
++    const j = JSON.parse(fs.readFileSync(TID_OWNER_FILE, 'utf8'));
++    if (j && typeof j === 'object') tidOwnerMap = j;
++  } catch {}
++  return tidOwnerMap;
++}
++function rememberTidOwner(tid, uin) {
++  const t = String(tid || '').trim();
++  const u = String(uin || '').trim();
++  if (!t || !/^\d+$/.test(u)) return;
++  const m = loadTidOwner();
++  if (m[t] === u) return;
++  m[t] = u;
++  try {
++    // 控制大小：超过 2000 条就丢最早的一半
++    const keys = Object.keys(m);
++    if (keys.length > 2000) {
++      for (const k of keys.slice(0, keys.length - 1000)) delete m[k];
++    }
++    fs.writeFileSync(TID_OWNER_FILE, JSON.stringify(m));
++  } catch {}
++}
++function lookupTidOwner(tid) {
++  const m = loadTidOwner();
++  return m[String(tid || '').trim()] || '';
++}
++/** 解析「该用哪个 target_uin」：显式参数 > tid 缓存 > 配置主人 > 自己 */
++function resolveTargetUin(tid, explicit, selfUin) {
++  if (explicit !== undefined && explicit !== null && String(explicit).trim() !== '') return Number(explicit);
++  const cached = lookupTidOwner(tid);
++  if (cached) return Number(cached);
++  try {
++    const owner = String(cfg?.ownerQQ ?? '').trim();
++    if (/^\d+$/.test(owner)) return Number(owner);
++  } catch {}
++  return Number(selfUin);
++}
++
+ const server = new McpServer({ name: 'qzone', version: '0.2.0' });
+ 
+ server.tool('qzone_feeds', '只读：读取指定 QQ 号（默认登录号）的 QQ空间说说列表，含正文、时间、评论数、前几条评论，以及说说里的图片 URL。不发布、不点赞、不修改。', { uin: z.number().optional(), pos: z.number().optional(), num: z.number().optional() }, async ({ uin, pos, num }) => {
+   const a = await auth();
+   const target = String(uin ?? a.uin);
+   const d = await qzone('emotion_cgi_msglist_v6', { uin: target, ftype: '0', sort: '0', pos: String(pos ?? 0), num: String(Math.min(num ?? 10, 20)) });
++  for (const f of (d.msglist || [])) rememberTidOwner(f.tid, target);
+   const feeds = (d.msglist || []).map((f) => ({
+     tid: f.tid,
++    ownerUin: Number(target),
+     content: String(f.content ?? '').slice(0, 500),
+     time: f.createTime2 || f.created_time || f.createTime || '',
+     commentCount: Number(f.cmtnum ?? 0),
+@@ -104,17 +158,22 @@
+ 
+ server.tool(
+   'qzone_comment_detail',
+-  '看某条说说的详情与评论（含**评论 id**，回复评论时要用）。tid 从 qzone_feeds 拿。',
+-  { tid: z.string(), uin: z.number().optional() },
+-  async ({ tid, uin }) => {
++  '看某条说说的详情与评论（含**评论 id**，回复评论时要用）。tid 从 qzone_feeds 拿。' +
++    '不是自己空间的说说要带 target_uin（说说主人QQ号）；qzone_feeds 拉过对方空间后会自动记住。',
++  { tid: z.string(), target_uin: z.number().optional().describe('说说主人QQ号（好友的说说必填）'), uin: z.number().optional().describe('target_uin 的旧别名') },
++  async ({ tid, target_uin, uin }) => {
+     try {
+       const a = await auth();
+-      const target = Number(uin ?? a.uin);
+-      const d = await napcat('get_qzone_msg_detail', { tid: String(tid), uin: target });
++      const target = resolveTargetUin(tid, target_uin ?? uin, a.uin);
++      rememberTidOwner(tid, target);
++      const d = await napcat('get_qzone_msg_detail', { tid: String(tid), target_uin: target });
+       if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
+-      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, tid, ...d.data }, null, 2) }] };
++      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, tid, target_uin: target, ...d.data }, null, 2) }] };
+     } catch (e) {
+-      return { content: [{ type: 'text', text: `读评论详情失败：${e?.message ?? e}` }], isError: true };
++      const hint = /已删除|deleted|-8|-10052/i.test(String(e?.message ?? e))
++        ? '\n提示：这条可能不是你空间里的说说。带上 target_uin（说说主人的QQ号）再试；如果不知道是谁的，先用 qzone_feeds 拉对方空间。'
++        : '';
++      return { content: [{ type: 'text', text: `读评论详情失败：${e?.message ?? e}${hint}` }], isError: true };
+     }
+   },
+ );
+@@ -143,10 +202,12 @@
+     }
+     try {
+       const a = await auth();
++      const owner = resolveTargetUin(tid, target_uin, a.uin);
++      rememberTidOwner(tid, owner);
+       const params = {
+         tid: String(tid),
+         content: String(content),
+-        target_uin: Number(target_uin ?? a.uin),
++        target_uin: owner,
+       };
+       if (comment_id !== undefined) {
+         params.comment_id = String(comment_id);
+@@ -160,7 +221,10 @@
+       if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
+       return { content: [{ type: 'text', text: `评论已发（comment_id=${d?.data?.comment_id ?? '?'}）` }] };
+     } catch (e) {
+-      return { content: [{ type: 'text', text: `评论失败：${e?.message ?? e}` }], isError: true };
++      const hint = /已删除|deleted|-8|-10052/i.test(String(e?.message ?? e))
++        ? '\n提示：这条说说不在当前账号自己的空间里，需要 target_uin（说说主人QQ号）。先用 qzone_feeds 拉对方空间再评论。'
++        : '';
++      return { content: [{ type: 'text', text: `评论失败：${e?.message ?? e}${hint}` }], isError: true };
+     }
+   },
+ );
+@@ -172,7 +236,9 @@
+   async ({ tid, target_uin }) => {
+     try {
+       const a = await auth();
+-      const d = await napcat('like_qzone', { tid: String(tid), target_uin: Number(target_uin ?? a.uin) });
++      const owner = resolveTargetUin(tid, target_uin, a.uin);
++      rememberTidOwner(tid, owner);
++      const d = await napcat('like_qzone', { tid: String(tid), target_uin: owner });
+       if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
+       return { content: [{ type: 'text', text: '已点赞' }] };
+     } catch (e) {
+@@ -188,7 +254,8 @@
+   async ({ tid, target_uin }) => {
+     try {
+       const a = await auth();
+-      const d = await napcat('unlike_qzone', { tid: String(tid), target_uin: Number(target_uin ?? a.uin) });
++      const owner = resolveTargetUin(tid, target_uin, a.uin);
++      const d = await napcat('unlike_qzone', { tid: String(tid), target_uin: owner });
+       if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
+       return { content: [{ type: 'text', text: '已取消点赞' }] };
+     } catch (e) {
