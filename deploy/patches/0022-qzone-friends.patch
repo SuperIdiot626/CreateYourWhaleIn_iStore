@@ -1,0 +1,128 @@
+--- a/src/mcp-qzone.js
++++ b/src/mcp-qzone.js
+@@ -111,15 +111,15 @@
+   return m[String(tid || '').trim()] || '';
+ }
+ /** 解析「该用哪个 target_uin」：显式参数 > tid 缓存 > 配置主人 > 自己 */
+-function resolveTargetUin(tid, explicit, selfUin) {
++function resolveTargetUin(tid, explicit) {
++  // 显式参数 > tid 缓存 > **不猜**。
++  // 之前查不到会退回配置里的 ownerQQ —— 那是错的：她以后会有别的好友，
++  // 猜成主人只会得到 "该条内容已被删除"，而且错误藏着掖着很难查。
++  // 现在返回 undefined 表示"不知道"，让网关按自己空间处理；失败时给出补救提示。
+   if (explicit !== undefined && explicit !== null && String(explicit).trim() !== '') return Number(explicit);
+   const cached = lookupTidOwner(tid);
+   if (cached) return Number(cached);
+-  try {
+-    const owner = String(cfg?.ownerQQ ?? '').trim();
+-    if (/^\d+$/.test(owner)) return Number(owner);
+-  } catch {}
+-  return Number(selfUin);
++  return undefined;
+ }
+ 
+ const server = new McpServer({ name: 'qzone', version: '0.2.0' });
+@@ -157,6 +157,25 @@
+ // 所以详情优先走网关，失败再退回 web。
+ 
+ server.tool(
++  'qzone_friends',
++  '列出你的 QQ 好友（QQ号 + 昵称）。想去谁的空间看看/评论前，先用它拿到对方 QQ 号，' +
++    '再 qzone_feeds(uin=那个号) 拉对方的说说。',
++  {},
++  async () => {
++    try {
++      const d = await napcat('get_friend_list');
++      const list = (Array.isArray(d?.data) ? d.data : []).map((f) => ({
++        uin: Number(f.user_id),
++        name: f.remark || f.nickname || '',
++      }));
++      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, count: list.length, friends: list }, null, 2) }] };
++    } catch (e) {
++      return { content: [{ type: 'text', text: `拿好友列表失败：${e?.message ?? e}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
+   'qzone_comment_detail',
+   '看某条说说的详情与评论（含**评论 id**，回复评论时要用）。tid 从 qzone_feeds 拿。' +
+     '不是自己空间的说说要带 target_uin（说说主人QQ号）；qzone_feeds 拉过对方空间后会自动记住。',
+@@ -164,9 +183,11 @@
+   async ({ tid, target_uin, uin }) => {
+     try {
+       const a = await auth();
+-      const target = resolveTargetUin(tid, target_uin ?? uin, a.uin);
+-      rememberTidOwner(tid, target);
+-      const d = await napcat('get_qzone_msg_detail', { tid: String(tid), target_uin: target });
++      const target = resolveTargetUin(tid, target_uin ?? uin);
++      if (target !== undefined) rememberTidOwner(tid, target);
++      const detailParams = { tid: String(tid) };
++      if (target !== undefined) detailParams.target_uin = target;
++      const d = await napcat('get_qzone_msg_detail', detailParams);
+       if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
+       return { content: [{ type: 'text', text: JSON.stringify({ ok: true, tid, target_uin: target, ...d.data }, null, 2) }] };
+     } catch (e) {
+@@ -202,13 +223,13 @@
+     }
+     try {
+       const a = await auth();
+-      const owner = resolveTargetUin(tid, target_uin, a.uin);
+-      rememberTidOwner(tid, owner);
++      const owner = resolveTargetUin(tid, target_uin);
++      if (owner !== undefined) rememberTidOwner(tid, owner);
+       const params = {
+         tid: String(tid),
+         content: String(content),
+-        target_uin: owner,
+       };
++      if (owner !== undefined) params.target_uin = owner;
+       if (comment_id !== undefined) {
+         params.comment_id = String(comment_id);
+         params.comment_uin = Number(comment_uin);
+@@ -236,9 +257,11 @@
+   async ({ tid, target_uin }) => {
+     try {
+       const a = await auth();
+-      const owner = resolveTargetUin(tid, target_uin, a.uin);
+-      rememberTidOwner(tid, owner);
+-      const d = await napcat('like_qzone', { tid: String(tid), target_uin: owner });
++      const owner = resolveTargetUin(tid, target_uin);
++      if (owner !== undefined) rememberTidOwner(tid, owner);
++      const likeParams = { tid: String(tid) };
++      if (owner !== undefined) likeParams.target_uin = owner;
++      const d = await napcat('like_qzone', likeParams);
+       if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
+       return { content: [{ type: 'text', text: '已点赞' }] };
+     } catch (e) {
+@@ -254,8 +277,10 @@
+   async ({ tid, target_uin }) => {
+     try {
+       const a = await auth();
+-      const owner = resolveTargetUin(tid, target_uin, a.uin);
+-      const d = await napcat('unlike_qzone', { tid: String(tid), target_uin: owner });
++      const owner = resolveTargetUin(tid, target_uin);
++      const unlikeParams = { tid: String(tid) };
++      if (owner !== undefined) unlikeParams.target_uin = owner;
++      const d = await napcat('unlike_qzone', unlikeParams);
+       if (d?.status !== 'ok' || d?.retcode !== 0) throw new Error(d?.wording || `retcode=${d?.retcode}`);
+       return { content: [{ type: 'text', text: '已取消点赞' }] };
+     } catch (e) {
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -40,9 +40,14 @@
+       · 主人让你改名/换签名/改性别 → qq_set_profile；让你换头像 → qq_set_avatar（给图片 URL）。
+ 
+       【QQ空间互动】（2026-12-12 新增）
+-      · 看说说：qzone_feeds（tid 就从这里拿）；看评论详情（含评论 id）：qzone_comment_detail。
++      · 想看好朋友的空间：先用 qzone_friends 拿对方 QQ 号 → qzone_feeds(uin=那个号) 拉说说。
++      · 看说说：qzone_feeds（tid 就从这里拿，同时会记住"这条说说属于谁"）；
++        看评论详情（含评论 id）：qzone_comment_detail。
+       · 评论：qzone_comment(tid, content)；回复某条一级评论再加 comment_id + comment_uin
+         （从 qzone_comment_detail 的 comments[].comment_id / uin 取）。
++        评论**好友**的说说时：先 qzone_feeds(uin=好友QQ) 拉一次（工具会自动记住 tid→主人），
++        之后只传 tid 也能评；或者直接给 target_uin=好友QQ。
++        如果报"该条内容已被删除"，八成就是不知道这条属于谁 —— 按上面的顺序补一步。
+       · 点赞 / 取消：qzone_like(tid) / qzone_unlike(tid)。
+       · 分寸：**只在主人要求、或你看到真有意思的内容想说一句时才用**；别到处点赞评论刷存在感。
+         评论要像真人说话，别写客服腔。
