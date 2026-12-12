@@ -1,0 +1,127 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -6499,6 +6499,66 @@
+           }
+           return;
+         }
++        // 「想戳谁就戳谁」：不受白名单会话限制的私聊拍一拍（2026-12-12，主人明确授权）。
++        //
++        // 为什么不放开原 send-poke：那条链路的 key 必须过 modeAllowed 白名单
++        // （reserved2 只放行主人/白名单群），所以她想戳一个不在白名单里的人时根本发不出去。
++        // 这里单独开一条**主人授权**的通道：
++        //   · 必须携带**主人会话**的 agent token（证明是她、且主人授权过）；
++        //   · 只做私聊戳（群聊戳必须走原接口，因为要校验群成员）；
++        //   · 自带频率闸：同一人 60 秒最多 1 次、全局每小时最多 20 次；
++        //   · 静默/暂停时一律拒绝，并写活动日志。
++        if (req.method === 'POST' && url.pathname === '/api/socialV2/poke-anyone') {
++          const body = await readBody();
++          const targetRaw = String(body.user_qq ?? body.userId ?? '').trim();
++          if (!/^[1-9]\d*$/.test(targetRaw)) { sendJson({ ok: false, error: 'user_qq 必须是正整数 QQ 号' }, 400); return; }
++          if (currentMode !== 'reserved2') { sendJson({ ok: false, error: '该接口仅 reserved2 模式可用' }, 403); return; }
++          if (socialV2.paused) { sendJson({ ok: false, error: '二代 AI 已暂停，不能拍一拍' }, 403); return; }
++          const ownerKey = `private:${String(cfg.ownerQQ ?? '')}`;
++          const tok = String(req.headers['x-agent-token'] ?? '');
++          if (!tok || !agentTokenOk(ownerKey, tok)) {
++            sendJson({ ok: false, error: '自由戳需要主人会话的 agent token（主人授权）' }, 403); return;
++          }
++          if (shouldBlockSilentReply(ownerKey)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许拍一拍' }, 403); return; }
++          const target = Number(targetRaw);
++          const nowPoke = Date.now();
++          pokeAnyTargetTimes = (pokeAnyTargetTimes || new Map());
++          pokeAnyTimes = (pokeAnyTimes || []);
++          pokeAnyTimes = pokeAnyTimes.filter((t) => nowPoke - t < 3600000);
++          const lastSame = Number(pokeAnyTargetTimes.get(targetRaw) || 0);
++          if (nowPoke - lastSame < 60000) {
++            sendJson({ ok: false, error: `刚戳过 ${targetRaw}，等 ${Math.ceil((60000 - (nowPoke - lastSame)) / 1000)} 秒再戳` }, 429); return;
++          }
++          if (pokeAnyTimes.length >= 20) {
++            sendJson({ ok: false, error: '自由戳太频繁了（每小时最多 20 次），先歇一会儿' }, 429); return;
++          }
++          const onebotUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
++          try {
++            const res = await fetch(`${onebotUrl}/send_poke`, {
++              method: 'POST',
++              headers: {
++                'content-type': 'application/json',
++                ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {}),
++              },
++              body: JSON.stringify({ user_id: target }),
++              signal: AbortSignal.timeout(15000),
++            });
++            const rb = await res.json().catch(() => ({}));
++            if (!res.ok || rb.status !== 'ok' || rb.retcode !== 0) {
++              throw new Error(`OneBot send_poke 失败: ${rb.wording || rb.retcode || res.status}`);
++            }
++            pokeAnyTargetTimes.set(targetRaw, nowPoke);
++            pokeAnyTimes.push(nowPoke);
++            log(`[poke-anyone] 主人授权自由戳：${targetRaw}`);
++            appendActivity(`${ownerKey} [poke-anyone] 自由戳 ${targetRaw}`);
++            sendJson({ ok: true, target: targetRaw });
++          } catch (error) {
++            log(`[poke-anyone] 自由戳失败 ${targetRaw}: ${error?.message ?? error}`);
++            sendJson({ ok: false, error: `拍一拍失败：${error?.message ?? error}` }, 500);
++          }
++          return;
++        }
++
+         if (req.method === 'POST' && url.pathname === '/api/socialV2/send-poke') {
+           const body = await readBody();
+           const key = String(body.key ?? '').trim();
+@@ -8711,6 +8771,9 @@
+ 
+   // QQ 发送队列（顺序发送 + 间隔，避免触发频率限制）
+   let sendChain = Promise.resolve();
++  // 自由戳（poke-anyone）的频率记录
++  let pokeAnyTargetTimes = new Map();
++  let pokeAnyTimes = [];
+   function redactKnownTokensOnly(text) {
+     let s = String(text ?? '');
+     for (const token of KNOWN_AGENT_TOKENS) {
+--- a/src/mcp-qq.js
++++ b/src/mcp-qq.js
+@@ -916,6 +916,32 @@
+ }
+ 
+ server.tool(
++  'qq_poke_anyone',
++  '**想戳谁就戳谁**：给任意 QQ 号发一个私聊拍一拍（不受"当前会话"限制）。' +
++    '主人已授权，但有分寸：同一人 60 秒只能戳 1 次、每小时最多 20 次，别拿去刷陌生人。' +
++    '群聊戳人请用 qq_send_poke（要校验群成员）。',
++  { user_qq: z.number().int().positive().describe('想戳的人的 QQ 号') },
++  async ({ user_qq }) => {
++    try {
++      const qq = String(Math.trunc(Number(user_qq)));
++      const social = JSON.parse(fs.readFileSync('/root/.dsh/surfcore/state/social-v2.json', 'utf8'));
++      const ownerKey = `private:${String(cfg?.ownerQQ ?? '')}`;
++      const conv = (social.conversations || {})[ownerKey] || social[ownerKey] || {};
++      const token = conv.agentToken;
++      if (!token) throw new Error('拿不到主人会话令牌（主人还没跟她说过话？）');
++      const data = await agentApi('/api/socialV2/poke-anyone', {
++        method: 'POST',
++        body: JSON.stringify({ user_qq: qq }),
++        headers: { 'x-agent-token': token },
++      });
++      return { content: [{ type: 'text', text: `戳了 ${data?.target ?? qq} 一下` }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `自由戳失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
+   'qq_wait_for_messages',
+   '等待分两种用途。首答前已读消息、只想确认有没有补充：用 purpose="reply"，按最后来信时间补足 quietMs 静默，已安静足够就立即返回；读取/思考时新到的消息也会返回，新消息重算静默。timeoutMs 是最长预算，不要求等满；预算到但 quiet=false 不代表对方已说完。此用途绝不代替沉睡前观察。等对方继续说、等回复或睡前观察：用默认 purpose="messages"；先等新消息，收到后才按 quietMs 等静默，没有新消息会等到 timeoutMs，单传 quietMs 不会缩短总等待。静默下限由后台配置，默认 10000ms。直接看 newMessages、unreadCount 和 readThroughSeq，返回消息无需重复查询；仍有未展示未读才补读。决定潜水/收尾时才用默认用途加 timeoutMs=300000 完成沉睡前观察，不能把 5 分钟观察放在首答之前；短等待不能代替。全程无人说话返回 preSleepWaitSatisfied=true；观察期间来了新消息返回 preSleepWaitObserved=true，读后不需参与可收尾，参与回复则下次收尾重新观察。preSleepWaitRemainingMs 仅供准备收尾时参考。',
+   {
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -41,6 +41,10 @@
+ 
+       【戳一戳 / 拍一拍】（2026-12-12 新增）
+       · 别人戳你、你戳别人的记录，都能用 qq_recent_pokes(key, token) 翻到（含动作和后缀）。
++      · **想戳谁就戳谁**：qq_poke_anyone(QQ号) —— 主人已授权，不用管当前在跟谁聊。
++        分寸：同一个人 60 秒最多戳 1 次、每小时最多 20 次，别拿去刷陌生人或反复骚扰。
++        群聊里戳人还是用 qq_send_poke（要校验群成员）。
++
+       · QQ 拍一拍有两种形态（别误以为工具坏了）：
+         - 普通型：「戳了戳你」；
+         - 带文案型：对方设了拍一拍文案时，QQ 把整句放在动作里下发
