@@ -1,0 +1,199 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -1199,6 +1199,10 @@
+   // 定期主动私聊主人，分享所想（🧀）或提出索取。默认开，但受安静时段/每日上限/token 额度约束。
+   cfg.purpose = normalizePurposeConfig(file.purpose, { ownerQQ: cfg.ownerQQ });
+ 
++  // 自主时间（2026-12-12）：loadConfig 是白名单式构造，未知段会被丢掉，
++  // 所以这里必须显式搬一次，否则 cfg.autonomy 永远是 undefined（用默认值）。
++  cfg.autonomy = (file.autonomy && typeof file.autonomy === 'object' && !Array.isArray(file.autonomy)) ? file.autonomy : {};
++
+   // B站记忆 / 动态同步 / 每日分享（config.json → biliBridge，全部可选，默认开启）。
+   {
+     const b = file.biliBridge && typeof file.biliBridge === 'object' && !Array.isArray(file.biliBridge) ? file.biliBridge : {};
+@@ -3690,6 +3694,8 @@
+         if (cfg.purpose?.enabled !== false) {
+           try { startPurposeLoop(); } catch (error) { log(`[目的] 启动失败：${error?.message ?? error}`); }
+         }
++        // 自主时间：空闲时她自己找点事做（不等别人说话）
++        try { startAutonomyLoop(); } catch (error) { log(`[自主] 启动失败：${error?.message ?? error}`); }
+         if (currentMode === 'reserved2') {
+           // 首次确定模式为 reserved2 后再恢复持久化的有限睡眠定时器，
+           // 避免在 initial chat 模式下设置定时器导致 timeout 唤醒被模式守卫吞掉。
+@@ -11589,6 +11595,165 @@
+     }
+   }
+ 
++  // ── 自主时间（2026-12-12）────────────────────────────────────────────
++  // 之前她只在「有人说话」时才动：purpose 那套是"主动给主人发消息"，2.5~5 小时一次，
++  // 而且目标是聊天，不是"自己去做点什么"。
++  // 这里加一条独立的自主循环：空闲时定期唤醒她，给她一份"自由活动菜单"，
++  // 让她自己决定刷 B站 / 逛空间 / 写本子 / 翻相册 / 戳人，或什么都不做。
++  // 关键分寸：**不强制给主人发消息**，只在她真有想分享时发一条。
++  const AUTONOMY_FILE = path.join(STATE_DIR, 'autonomy.json');
++  let autonomyState = { day: '', countToday: 0, nextFireAt: 0, lastAt: 0, lastSkip: null };
++  let autonomyTimer = null;
++  let autonomyRunning = false;
++
++  function loadAutonomyState() {
++    try {
++      const j = JSON.parse(fs.readFileSync(AUTONOMY_FILE, 'utf8'));
++      if (j && typeof j === 'object') autonomyState = { ...autonomyState, ...j };
++    } catch {}
++  }
++  function saveAutonomyState() {
++    try { fs.writeFileSync(AUTONOMY_FILE, JSON.stringify(autonomyState, null, 2)); } catch (e) { log(`[自主] 保存状态失败：${e?.message ?? e}`); }
++  }
++  function autonomyConfig() {
++    const c = cfg.autonomy || {};
++    const gapMin = Number(c.gapMinMs) || 45 * 60000;
++    return {
++      enabled: c.enabled !== false,
++      gapMinMs: gapMin,
++      gapMaxMs: Math.max(gapMin, Number(c.gapMaxMs) || 120 * 60000),
++      dailyMax: Number.isFinite(Number(c.dailyMax)) ? Number(c.dailyMax) : 6,
++      quietStart: String(c.quietStart || '00:30'),
++      quietEnd: String(c.quietEnd || '08:30'),
++      idleMinMs: Number.isFinite(Number(c.idleMinMs)) ? Number(c.idleMinMs) : 10 * 60000,
++    };
++  }
++  function hhmmToMin(s) {
++    const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || '').trim());
++    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
++  }
++  function autonomyQuiet(now, c) {
++    const st = hhmmToMin(c.quietStart);
++    const en = hhmmToMin(c.quietEnd);
++    if (st == null || en == null || st === en) return false;
++    const d = new Date(now);
++    const cur = d.getHours() * 60 + d.getMinutes();
++    return st < en ? (cur >= st && cur < en) : (cur >= st || cur < en);
++  }
++  function planNextAutonomy(now, c) {
++    const span = Math.max(1, c.gapMaxMs - c.gapMinMs);
++    let next = now + c.gapMinMs + Math.floor(Math.random() * span);
++    if (autonomyQuiet(next, c)) {
++      const en = hhmmToMin(c.quietEnd);
++      if (en != null) {
++        const d = new Date(next);
++        d.setHours(Math.floor(en / 60), en % 60, 0, 0);
++        if (d.getTime() <= next) d.setDate(d.getDate() + 1);
++        next = d.getTime();
++      }
++    }
++    return next;
++  }
++  function autonomyPrompt() {
++    // 自由时间不是"待机"：每次抽一件具体小事，明确要求至少动一次手。
++    // 之前只说"可以做什么"，她会选择"懂事地睡觉"；改成指令式 + 随机任务后才会真的做事。
++    const tasks = [
++      { name: '刷 B站热榜', steps: '先调用 bili_hot_videos（或 bili_rank）看几条；挑一个你感兴趣的，用 bili_video_info 或 bili_comments 多看一眼；如果真喜欢，把封面用 album_save 存进相册。' },
++      { name: '逛小黑盒', steps: '调用 heybox_feed 看几条；挑一个感兴趣的，用 heybox_search 或 heybox_comments 深入看一眼，值得就记住（qq_note_append 一句话）。' },
++      { name: '逛逛 QQ空间', steps: '调用 qzone_feeds 翻一翻；遇到有意思的说说就 qzone_like 点个赞（别评论陌生人）；看到好图可以 album_save 存起来。' },
++      { name: '写本子', steps: '回想今天看到或发生过的一件事，用 qq_note_append 写两三句，记下你当时的想法。' },
++      { name: '翻翻相册', steps: '调用 album_list 看看以前存的图；挑一张，用 album_tag 补一句"当时为什么存"（顺便想想那时候的自己）。' },
++    ];
++    const t = tasks[Math.floor(Math.random() * tasks.length)];
++    return [
++      '【自由时间】没有人在等你回消息，这是你自己的时间。',
++      '',
++      `现在去做一件小事：**${t.name}**。`,
++      `步骤：${t.steps}`,
++      '',
++      '要求：**至少真的调用一个工具**（qq_close_conversation 这类收尾工具不算）。',
++      '做完用 qq_close_conversation 收尾，summary 里写清你刚做了什么。',
++      '给主人发消息是**可选**的，最多一条；但**不许**什么都没做就直接睡。',
++    ].join('\n');
++  }
++  async function autonomyTick() {
++    if (autonomyRunning) return;
++    const c = autonomyConfig();
++    if (!c.enabled) return;
++    if (currentMode !== 'reserved2' || socialV2.paused || cfg.socialV2?.enabled === false) return;
++    if (purposeCarrierNow() === 'pet') return;
++    if (petFocusEnabled()) return;
++    const owner = purposeOwnerId();
++    if (!owner) return;
++    const key = `private:${owner}`;
++    const now = Date.now();
++    const day = new Date(now).toISOString().slice(0, 10);
++    if (autonomyState.day !== day) { autonomyState.day = day; autonomyState.countToday = 0; }
++    if (now < Number(autonomyState.nextFireAt || 0)) return;
++    if (Number(autonomyState.countToday || 0) >= c.dailyMax) {
++      autonomyState.nextFireAt = now + 60 * 60000;
++      saveAutonomyState();
++      return;
++    }
++    if (autonomyQuiet(now, c)) {
++      autonomyState.nextFireAt = planNextAutonomy(now, c);
++      saveAutonomyState();
++      return;
++    }
++    const st = socialV2.conversations.get(key) || {};
++    const lastAct = Math.max(Number(st.lastIncomingAt || 0), Number(st.lastAiReplyAt || 0), Number(st.lastActionAt || 0));
++    if (c.idleMinMs > 0 && lastAct && now - lastAct < c.idleMinMs) {
++      const wait = Math.max(5 * 60000, lastAct + c.idleMinMs - now);
++      autonomyState.nextFireAt = now + wait;
++      autonomyState.lastSkip = { at: now, reason: 'idle', until: autonomyState.nextFireAt };
++      saveAutonomyState();
++      if (!autonomyState.lastSkipLogged || Date.now() - autonomyState.lastSkipLogged > 30 * 60000) {
++        autonomyState.lastSkipLogged = Date.now();
++        log(`[自主] 跳过：她还在聊天（空闲阈值 ${Math.round(c.idleMinMs / 60000)} 分钟），${new Date(autonomyState.nextFireAt).toLocaleString()} 再试`);
++      }
++      return;
++    }
++    if (purposeRun) { autonomyState.nextFireAt = now + 10 * 60000; saveAutonomyState(); return; }
++    autonomyRunning = true;
++    try {
++      autonomyState.countToday = Number(autonomyState.countToday || 0) + 1;
++      autonomyState.lastAt = now;
++      autonomyState.nextFireAt = planNextAutonomy(now, c);
++      saveAutonomyState();
++      const st2 = getSocialV2State(key);
++      st2.wakeTimes = Array.isArray(st2.wakeTimes) ? st2.wakeTimes : [];
++      st2.wakeTimes.push(now);
++      if (st2.wakeTimes.length > 200) st2.wakeTimes = st2.wakeTimes.slice(-200);
++      st2.lastWakeReason = 'autonomy';
++      saveSocialV2State();
++      const result = await deliverPrompt(key, autonomyPrompt(), { wakeReason: 'autonomy' });
++      if (!result || result.ok !== true) throw new Error(result?.error || '投递被拒绝');
++      log(`[自主] 自由时间唤醒（今天第 ${autonomyState.countToday}/${c.dailyMax} 次），下次 ${new Date(autonomyState.nextFireAt).toLocaleString()}`);
++      appendActivity(`[自主] 自由时间唤醒（今天第 ${autonomyState.countToday} 次）`);
++    } catch (error) {
++      autonomyState.countToday = Math.max(0, Number(autonomyState.countToday || 0) - 1);
++      saveAutonomyState();
++      log(`[自主] 唤醒失败：${error?.message ?? error}`);
++    } finally {
++      autonomyRunning = false;
++    }
++  }
++  function startAutonomyLoop() {
++    if (autonomyTimer) return;
++    loadAutonomyState();
++    const c = autonomyConfig();
++    if (!c.enabled) { log('[自主] 已关闭（cfg.autonomy.enabled=false）'); return; }
++    if (!autonomyState.nextFireAt) {
++      autonomyState.nextFireAt = Date.now() + 3 * 60000;
++      saveAutonomyState();
++    }
++    autonomyTimer = setInterval(() => { void autonomyTick(); }, 60 * 1000);
++    autonomyTimer.unref?.();
++    log(`[自主] 配置：空闲阈值 ${Math.round(c.idleMinMs / 60000)} 分钟，间隔 ${Math.round(c.gapMinMs / 60000)}~${Math.round(c.gapMaxMs / 60000)} 分钟，每日 ${c.dailyMax} 次`);
++    log(`[自主] 已启动：每 60 秒检查；下次 ${new Date(autonomyState.nextFireAt).toLocaleString()}`);
++    setTimeout(() => { void autonomyTick(); }, 15000).unref?.();
++  }
++
+   function startPurposeLoop() {
+     if (purposeTimer) return;
+     ensurePurposeSchedule(purposeState, { now: Date.now(), config: cfg.purpose });
+@@ -13339,6 +13504,10 @@
+     if (reason === 'poke') {
+       return `${base}【唤醒】${key}\n原因：有人拍了一拍（可能拍了你，也可能拍了别人）。\n先看未读/最近消息里的 [拍一拍] 事件：如果是拍你，可以自然回应一句，也可以用 qq_send_poke 回一个拍一拍；如果是拍别人，觉得有趣也可以接梗。除了回应，偶尔也可以主动戳一下正在聊的人/熟人，像真人手贱/提醒/逗一下，但别频繁。不想接就安静收尾（qq_mark_read 或 qq_set_wake_config）。`;
+     }
++    if (reason === 'autonomy') {
++      // 自由时间：任务式提示（见 autonomyPrompt），不再走"有人找你吗"的通用模板。
++      return `${base}【自由时间】${key}\n${autonomyPrompt()}\n`;
++    }
+     return `${base}【唤醒】${key}\n原因：${reason}\n【行动前】先判断：群里在聊什么？热闹还是冷清？有没有人直接找你？对方说完了吗？你有没有真正想说的？\n如果群聊正热但没人叫你，可以插一句有趣的/相关的，插不上再看情况潜水；不要一上来就划走。\n【引用：只在必要时用】只有你这条消息指向的人或消息并非最新一条别人的消息，或者你连续的几句话中不同消息指代的是不同的消息或人时，才用 qq_reply 或 qq_send_message 的 replyToMessageId 指向具体那条；其他情况不要引用，别让对方猜。\n你可以调用工具查看未读消息、人设、状态，自行决定是否发言；决定潜水前必须按上面的【沉睡前强制等待】先等够观察窗口。开口前先看【对话收尾判断】：判断这段已自然结束时，不用再补一句，直接 qq_close_conversation 收尾。`;
+   }
+ 

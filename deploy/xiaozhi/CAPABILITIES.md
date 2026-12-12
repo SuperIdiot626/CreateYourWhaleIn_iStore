@@ -207,3 +207,19 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 桥接行为 | `deploy/patches/*.patch`（改 surfcore） | 打补丁 + 重启 |
 | 她的人设/规则 | `bootstrap/templates/preset.agent.cordis.yml` | 部署 + 重启 DSH |
 | MCP 注册 | `bootstrap/templates/profile.cordis.patch.yml` | 部署 + 重启 DSH |
+
+### 自主时间（2026-12-12）
+
+让她**不等别人说话**也能自己找事做。桥接里每 60 秒 tick 一次，满足条件就唤醒她并下发一件具体任务（随机抽）：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `autonomy.enabled` | true | 总开关 |
+| `autonomy.gapMinMs` / `gapMaxMs` | 45 / 120 分钟 | 两次自由时间的随机间隔 |
+| `autonomy.dailyMax` | 6 | 每天最多几次 |
+| `autonomy.quietStart` / `quietEnd` | 00:30 / 08:30 | 安静时段不打扰 |
+| `autonomy.idleMinMs` | 10 分钟 | 她还在跟人聊天时跳过 |
+
+任务池：刷 B站热榜 / 逛小黑盒 / 逛 QQ空间 / 写本子 / 翻相册。
+规则：必须至少调用一个工具（收尾不算）；给主人发消息是可选的、最多一条。
+状态：`state/autonomy.json`；日志关键字 `[自主]`。
