@@ -6,7 +6,7 @@
 //
 // 存储：/root/.dsh/fish-album/
 //   files/<id>.<ext>      原图（下载时已校验/归一化，能容忍 QQ 的私有头封装）
-//   thumbs/<id>.jpg       800px 缩略图（用 ffmpeg 生成；失败就退回原图）
+//   thumbs/<id>.jpg       1600px 缩略图（用 ffmpeg 生成；失败就退回原图）
 //   index.json            元数据（id/来源/备注/标签/时间/字节/尺寸）
 //
 // 设计约束：
@@ -63,7 +63,7 @@ function makeThumb(srcPath, outPath) {
   return new Promise((resolve) => {
     execFile(
       'ffmpeg',
-      ['-loglevel', 'error', '-y', '-i', srcPath, '-vf', 'scale=800:-2', '-q:v', '4', outPath],
+      ['-loglevel', 'error', '-y', '-i', srcPath, '-vf', 'scale=1600:-2', '-q:v', '4', outPath],
       { timeout: 20000 },
       (err) => resolve(!err && fs.existsSync(outPath)),
     );
@@ -233,17 +233,17 @@ server.tool(
 
 server.tool(
   'album_get',
-  '把相册里某一张图拿出来看（默认给缩略图；size="full" 看原图）。',
+  '把相册里某一张图拿出来看（默认给**原图**，看得更清楚；想省 token 才传 size="thumb"）。',
   {
     id: z.string().min(1).describe('相册里的 id'),
-    size: z.enum(['thumb', 'full']).optional().describe('默认 thumb'),
+    size: z.enum(['thumb', 'full']).optional().describe('默认 full（原图）；thumb 是 1600px 缩略图'),
   },
   async ({ id, size }) => {
     const idx = loadIndex();
     const e = idx.items.find((x) => x.id === String(id));
     if (!e) return { content: [{ type: 'text', text: `相册里没有 ${id}` }], isError: true };
     const content = [{ type: 'text', text: toEntryView(e) }];
-    const img = imageContent(e, size === 'full');
+    const img = imageContent(e, size !== 'thumb');
     if (img) content.push(img);
     else content.push({ type: 'text', text: '（图片文件丢了）' });
     return { content };

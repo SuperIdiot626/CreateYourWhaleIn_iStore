@@ -312,6 +312,7 @@ const TOOL_CONFIG_FLAGS = {
   qq_get_prompt: 'getPrompt',
   qq_get_unread_messages: 'getUnread',
   qq_get_recent_messages: 'getRecent',
+  qq_history: 'getHistory',
   qq_social_state: 'socialState',
   qq_mark_read: 'markRead',
   qq_close_conversation: 'closeConversation',
@@ -708,6 +709,32 @@ server.tool(
       return { content: [{ type: 'text', text: `查拍一拍失败：${error?.message ?? error}` }], isError: true };
     }
   },
+);
+
+server.tool(
+  'qq_history',
+  '翻更早的聊天记录（本地只保留最近约 100 条，这里从 QQ 服务器拉历史）。' +
+    '返回每条：时间、发言人、内容。**翻页**：把返回里最早那条的 messageId 传回来（messageId 参数）继续往更早翻。' +
+    '想找「上次聊到哪」「之前说过什么」时用。',
+  {
+    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+    count: z.number().int().min(1).max(100).optional().describe('取多少条，默认 30，最大 100'),
+    messageId: z.union([z.number(), z.string()]).optional().describe('翻页锚点：上一页最早那条的 messageId'),
+  },
+  async ({ key, token, count, messageId }) => {
+    try {
+      const q = new URLSearchParams({ key, count: String(count ?? 30) });
+      if (messageId !== undefined && messageId !== null && String(messageId).trim() !== '') q.set('messageId', String(messageId).trim());
+      const data = await agentApi(`/api/socialV2/history?${q.toString()}`, {
+        headers: { 'x-agent-token': token },
+        timeoutMs: 60000,
+      });
+      return { content: [{ type: 'text', text: serializeModelData(data) }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `翻历史失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
 );
 
 server.tool(

@@ -18,6 +18,13 @@
       - istoreos.tail9fd4a6.ts.net:8080
       - istoreos:8080
 
+# 图片限额（2026-12-18）：DSH 默认会把 >4MP / >4MB 的图自动压小，
+# 提高后小鱼能看到更大更清楚的图（8MP / 8MB，原图不超过这两个值就不压缩）。
+- id: attachment-local
+  config:
+    normalizedImageMaxPixels: 8388608
+    normalizedImageMaxBytes: 8388608
+
 # === qq-bridge MCP BEGIN ===
 # 由 scripts/setup-dsh.mjs 维护；这段区块会被整体替换，请勿手工编辑内部条目。
 - insert:

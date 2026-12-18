@@ -29,7 +29,7 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 项 | 内容 |
 |---|---|
 | MCP serverName | `qq` |
-| 工具数 | 53 |
+| 工具数 | 54 |
 | 源码 | [`mcp/qq/mcp-qq.js`](mcp/qq/mcp-qq.js) |
 | 部署 | `/root/.dsh/surfcore/src/mcp-qq.js` |
 | 依赖 | SnowLuma 网关（OneBot HTTP/WS）+ 桥接控制台 |
@@ -41,6 +41,7 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 |---|---|
 | 收发消息 | `qq_send_message` `qq_send_private_message` `qq_send_group_message` `qq_reply` `qq_send_burst` `qq_send_poke` |
 | 读消息 | `qq_get_unread_messages` `qq_get_recent_messages` `qq_wait_for_messages` `qq_get_message_detail` `qq_get_message_images` `qq_get_forward_msg` `qq_get_my_recent_messages` |
+| 翻更早的历史 | `qq_history`（从 QQ 服务器拉历史，支持 messageId 翻页） |
 | 会话管理 | `qq_get_prompt` `qq_social_state` `qq_mark_read` `qq_close_conversation` `qq_set_wake_config` |
 | 群 | `qq_list_groups` `qq_get_group_members` `qq_get_active_members` `qq_get_group_history` |
 | 语音 | `qq_send_voice` `qq_list_voices` |
@@ -153,9 +154,14 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 | 项 | 内容 |
 |---|---|
 | MCP serverName | `host` |
-| 工具数 | 1 |
+| 工具数 | 2 |
 | 源码 | [`mcp/host/mcp-host-server.js`](mcp/host/mcp-host-server.js) |
 | 归属 | 宿主内部，不建议给模型直接用 |
+| 工具 | `snowluma_status`（网关探活）、`host_stats`（CPU / 内存 / 负载 / 磁盘，2026-12-18） |
+
+> **图片视野（2026-12-18）**：DSH 默认会把 >4MP / >4MB 的图自动压缩（她原来"看不清大图"的原因）。
+> 已在 profile 给 `attachment-local` 放行到 **8MP / 8MB**；桥接单条媒体上限调到 **16MB**；
+> 相册缩略图 800→**1600px**，`album_get` 默认给**原图**。
 
 ---
 

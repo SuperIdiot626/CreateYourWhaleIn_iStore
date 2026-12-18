@@ -1,0 +1,282 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -5881,6 +5881,59 @@
+           sendJson({ ok: true, key, unreadCount: st.unread.length, ...(stickerMatch ? { stickerMatch } : {}), messages, readThroughSeq });
+           return;
+         }
++        // 历史消息（2026-12-18）：让她能翻更早的聊天记录。
++        // 本地 recentMessages 只留最近 ~100 条；更早的走网关的
++        // get_friend_msg_history / get_group_msg_history（从服务器拉，可翻页）。
++        if (req.method === 'GET' && url.pathname === '/api/socialV2/history') {
++          const key = String(url.searchParams.get('key') ?? '').trim();
++          const count = Math.min(100, Math.max(1, Number(url.searchParams.get('count')) || 30));
++          const messageId = String(url.searchParams.get('messageId') ?? url.searchParams.get('message_id') ?? '').trim();
++          const token = String(req.headers['x-agent-token'] ?? '').trim();
++          const km = /^(group|private):(\d+)$/.exec(key);
++          if (!km) { sendJson({ ok: false, error: 'key 格式应为 group:群号 或 private:QQ号' }, 400); return; }
++          const kind = km[1];
++          const id = Number(km[2]);
++          if (!Number.isFinite(id) || id <= 0 || !modeAllowed(key, kind, id, cfg, currentMode)) {
++            sendJson({ ok: false, error: '当前模式不允许读取该会话' }, 403); return;
++          }
++          if (currentMode === 'reserved2' && !token) {
++            sendJson({ ok: false, error: 'reserved2 模式读取历史必须携带 agent token' }, 403); return;
++          }
++          if (token && !agentTokenOk(key, token)) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
++          if (token && !v2ToolEnabled('getHistory')) { sendJson({ ok: false, error: '工具未启用：qq_history' }, 403); return; }
++          try {
++            const params = kind === 'group'
++              ? { group_id: id, count, ...(messageId ? { message_id: messageId } : {}) }
++              : { user_id: id, count, ...(messageId ? { message_id: messageId } : {}) };
++            const action = kind === 'group' ? 'get_group_msg_history' : 'get_friend_msg_history';
++            const data = await bot.raw(action, params);
++            const rawList = Array.isArray(data) ? data
++              : (Array.isArray(data?.messages) ? data.messages : (Array.isArray(data?.message) ? data.message : []));
++            const messages = [];
++            for (const mm of rawList) {
++              const sender = mm?.sender || {};
++              const senderId = sender.user_id ?? mm?.user_id ?? null;
++              const text = await segmentsToText(mm?.message, { includeReply: false });
++              let hasImage = false;
++              try { hasImage = Array.isArray(mm?.message) && mm.message.some((x) => x?.type === 'image' || x?.type === 'mface'); } catch {}
++              const t = Number(mm?.time || 0);
++              messages.push({
++                messageId: mm?.message_id ?? null,
++                time: t ? new Date(t * 1000).toLocaleString('zh-CN', { hour12: false }) : '',
++                timeMs: t ? t * 1000 : null,
++                sender: sender.card || sender.nickname || (senderId != null ? String(senderId) : ''),
++                senderId: senderId != null ? String(senderId) : null,
++                isSelf: senderId != null && String(senderId) === String(selfUserId),
++                text: String(text || '').slice(0, 500),
++                hasImage,
++              });
++            }
++            sendJson({ ok: true, key, count: messages.length, messages });
++          } catch (error) {
++            sendJson({ ok: false, error: `读取历史失败：${error?.message ?? error}` }, 500);
++          }
++          return;
++        }
+         if (req.method === 'GET' && url.pathname === '/api/socialV2/recent') {
+           const key = String(url.searchParams.get('key') ?? '').trim();
+           const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+--- a/src/mcp-qq.js
++++ b/src/mcp-qq.js
+@@ -312,6 +312,7 @@
+   qq_get_prompt: 'getPrompt',
+   qq_get_unread_messages: 'getUnread',
+   qq_get_recent_messages: 'getRecent',
++  qq_history: 'getHistory',
+   qq_social_state: 'socialState',
+   qq_mark_read: 'markRead',
+   qq_close_conversation: 'closeConversation',
+@@ -711,6 +712,32 @@
+ );
+ 
+ server.tool(
++  'qq_history',
++  '翻更早的聊天记录（本地只保留最近约 100 条，这里从 QQ 服务器拉历史）。' +
++    '返回每条：时间、发言人、内容。**翻页**：把返回里最早那条的 messageId 传回来（messageId 参数）继续往更早翻。' +
++    '想找「上次聊到哪」「之前说过什么」时用。',
++  {
++    key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
++    token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
++    count: z.number().int().min(1).max(100).optional().describe('取多少条，默认 30，最大 100'),
++    messageId: z.union([z.number(), z.string()]).optional().describe('翻页锚点：上一页最早那条的 messageId'),
++  },
++  async ({ key, token, count, messageId }) => {
++    try {
++      const q = new URLSearchParams({ key, count: String(count ?? 30) });
++      if (messageId !== undefined && messageId !== null && String(messageId).trim() !== '') q.set('messageId', String(messageId).trim());
++      const data = await agentApi(`/api/socialV2/history?${q.toString()}`, {
++        headers: { 'x-agent-token': token },
++        timeoutMs: 60000,
++      });
++      return { content: [{ type: 'text', text: serializeModelData(data) }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `翻历史失败：${error?.message ?? error}` }], isError: true };
++    }
++  }
++);
++
++server.tool(
+   'qq_social_state',
+   '查看指定会话的二代仿真状态：WakeConfig、未读数、上次唤醒原因、上次发言时间等（只读）。',
+   { key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'), token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）') },
+--- a/src/mcp-album.js
++++ b/src/mcp-album.js
+@@ -6,7 +6,7 @@
+ //
+ // 存储：/root/.dsh/fish-album/
+ //   files/<id>.<ext>      原图（下载时已校验/归一化，能容忍 QQ 的私有头封装）
+-//   thumbs/<id>.jpg       800px 缩略图（用 ffmpeg 生成；失败就退回原图）
++//   thumbs/<id>.jpg       1600px 缩略图（用 ffmpeg 生成；失败就退回原图）
+ //   index.json            元数据（id/来源/备注/标签/时间/字节/尺寸）
+ //
+ // 设计约束：
+@@ -63,7 +63,7 @@
+   return new Promise((resolve) => {
+     execFile(
+       'ffmpeg',
+-      ['-loglevel', 'error', '-y', '-i', srcPath, '-vf', 'scale=800:-2', '-q:v', '4', outPath],
++      ['-loglevel', 'error', '-y', '-i', srcPath, '-vf', 'scale=1600:-2', '-q:v', '4', outPath],
+       { timeout: 20000 },
+       (err) => resolve(!err && fs.existsSync(outPath)),
+     );
+@@ -233,17 +233,17 @@
+ 
+ server.tool(
+   'album_get',
+-  '把相册里某一张图拿出来看（默认给缩略图；size="full" 看原图）。',
++  '把相册里某一张图拿出来看（默认给**原图**，看得更清楚；想省 token 才传 size="thumb"）。',
+   {
+     id: z.string().min(1).describe('相册里的 id'),
+-    size: z.enum(['thumb', 'full']).optional().describe('默认 thumb'),
++    size: z.enum(['thumb', 'full']).optional().describe('默认 full（原图）；thumb 是 1600px 缩略图'),
+   },
+   async ({ id, size }) => {
+     const idx = loadIndex();
+     const e = idx.items.find((x) => x.id === String(id));
+     if (!e) return { content: [{ type: 'text', text: `相册里没有 ${id}` }], isError: true };
+     const content = [{ type: 'text', text: toEntryView(e) }];
+-    const img = imageContent(e, size === 'full');
++    const img = imageContent(e, size !== 'thumb');
+     if (img) content.push(img);
+     else content.push({ type: 'text', text: '（图片文件丢了）' });
+     return { content };
+--- a/src/mcp-host-server.js
++++ b/src/mcp-host-server.js
+@@ -21,6 +21,7 @@
+ // 永不安装、复制、打包或自动部署 SnowLuma 及其原生组件，也不程序化启停其进程。
+ // 用户在 QQ 侧不可用时得到的应该是**可操作的提示**（"请自行启动 SnowLuma"），而不是被代劳。
+ import fs from 'node:fs';
++import os from 'node:os';
+ import path from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+@@ -74,6 +75,83 @@
+ const server = new McpServer({ name: 'snowluma-host', version: '0.2.0-r4' });
+ 
+ server.tool(
++  'host_stats',
++  '查看这台机器（宿主）当前的 CPU 使用率、内存占用、负载、磁盘和运行时长——只读。' +
++    '主人问「电脑卡不卡」「内存还够吗」时用。数据来自 /proc 与 cgroup。',
++  {},
++  async () => {
++    try {
++      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++      const mb = (n) => (n / 1024 / 1024);
++      const gb = (n) => (n / 1024 / 1024 / 1024);
++      const readCpu = () => {
++        const line = fs.readFileSync('/proc/stat', 'utf8').split('\n').find((l) => l.startsWith('cpu '));
++        const p = line.trim().split(/\s+/).slice(1).map(Number);
++        const idle = (p[3] || 0) + (p[4] || 0);
++        const total = p.reduce((a, b) => a + b, 0);
++        return { idle, total };
++      };
++      let cgCpu = 0, cgCpu1 = 0;
++      try {
++        const m = fs.readFileSync('/sys/fs/cgroup/cpu.stat', 'utf8').match(/usage_usec\s+(\d+)/);
++        cgCpu1 = m ? Number(m[1]) : 0;
++      } catch {}
++      const t0 = Date.now();
++      const c1 = readCpu();
++      await sleep(300);
++      const c2 = readCpu();
++      const t1 = Date.now();
++      const dTotal = c2.total - c1.total;
++      const cpuPct = dTotal > 0 ? Math.max(0, Math.min(100, 100 * (1 - (c2.idle - c1.idle) / dTotal))) : 0;
++      try {
++        const m = fs.readFileSync('/sys/fs/cgroup/cpu.stat', 'utf8').match(/usage_usec\s+(\d+)/);
++        const now = m ? Number(m[1]) : cgCpu1;
++        cgCpu = Math.max(0, Math.min(100 * os.cpus().length, 100 * (now - cgCpu1) / Math.max(1, (t1 - t0) * 1000)));
++        cgCpu = Math.round(cgCpu / os.cpus().length * 10) / 10; // 折算成"单核百分比"
++      } catch {}
++      let mem = {};
++      try {
++        for (const line of fs.readFileSync('/proc/meminfo', 'utf8').split('\n')) {
++          const parts = line.split(/:\s+/);
++          if (parts.length === 2) mem[parts[0]] = parseFloat(parts[1]);
++        }
++      } catch {}
++      const memTotal = (mem.MemTotal || 0) * 1024;
++      const memAvail = ((mem.MemAvailable ?? mem.MemFree ?? 0)) * 1024;
++      const memUsed = Math.max(0, memTotal - memAvail);
++      const swapTotal = (mem.SwapTotal || 0) * 1024;
++      const swapFree = (mem.SwapFree || 0) * 1024;
++      let cgroupMem = null;
++      try {
++        const cur = Number(fs.readFileSync('/sys/fs/cgroup/memory.current', 'utf8').trim());
++        const maxRaw = fs.readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim();
++        cgroupMem = { used: cur, max: maxRaw === 'max' ? null : Number(maxRaw) };
++      } catch {}
++      let disk = null;
++      try {
++        const s = fs.statfsSync('/');
++        const total = s.blocks * s.bsize;
++        const free = s.bavail * s.bsize;
++        disk = { total, free, usedPct: total > 0 ? 100 * (total - free) / total : 0 };
++      } catch {}
++      const la = os.loadavg();
++      const lines = [
++        `CPU：${cpuPct.toFixed(1)}%（${os.cpus().length} 核）  负载：${la.map((x) => x.toFixed(2)).join(' / ')}（1/5/15 分钟）`,
++        `内存：${gb(memUsed).toFixed(2)} GB / ${gb(memTotal).toFixed(2)} GB（${memTotal ? (100 * memUsed / memTotal).toFixed(1) : 0}%）；可用 ${gb(memAvail).toFixed(2)} GB`,
++      ];
++      if (swapTotal > 0) lines.push(`Swap：${gb(swapTotal - swapFree).toFixed(2)} GB / ${gb(swapTotal).toFixed(2)} GB`);
++      if (cgroupMem) lines.push(`容器 dsh 内存：${mb(cgroupMem.used).toFixed(0)} MB${cgroupMem.max ? ` / ${mb(cgroupMem.max).toFixed(0)} MB` : ''}`);
++      if (disk) lines.push(`磁盘 /：已用 ${gb(disk.total - disk.free).toFixed(1)} GB / ${gb(disk.total).toFixed(1)} GB（${disk.usedPct.toFixed(1)}%）；剩 ${gb(disk.free).toFixed(1)} GB`);
++      const up = os.uptime();
++      lines.push(`运行时长：${(up / 3600).toFixed(1)} 小时`);
++      return { content: [{ type: 'text', text: lines.join('\n') }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `读系统状态失败：${error?.message ?? error}` }], isError: true };
++    }
++  }
++);
++
++server.tool(
+   'snowluma_status',
+   '检查 SnowLuma OneBot 网关是否在线（只读探活 get_login_info）。返回网关可达性、QQ 在线状态与账号信息。网关不可达时返回可操作的提示（本程序不会代你启动 SnowLuma）。',
+   {},
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -39,6 +39,12 @@
+         （qq_get_self_image 是另一套：Q 版小鲸鱼形象，不是 QQ 头像，别混。）
+       · 主人让你改名/换签名/改性别 → qq_set_profile；让你换头像 → qq_set_avatar（给图片 URL）。
+ 
++      【翻聊天记录】（2026-12-18 新增）
++      · qq_history(key, token, count?, messageId?) —— 本地只留最近约 100 条；
++        想翻更早的（"上次聊到哪""我们以前说过啥"）就用它，从 QQ 服务器拉历史。
++      · 翻页：把返回里**最早那条的 messageId** 作为 messageId 传回去，继续往更早翻。
++      · 看完觉得值得记的，可以 qq_note_append 写一句，下次就不用再翻。
++
+       【戳一戳 / 拍一拍】（2026-12-12 新增）
+       · 别人戳你、你戳别人的记录，都能用 qq_recent_pokes(key, token) 翻到（含动作和后缀）。
+       · **想戳谁就戳谁**：qq_poke_anyone(QQ号) —— 主人已授权，不用管当前在跟谁聊。
+@@ -57,6 +63,10 @@
+       · 你自己的被拍后缀没法用工具改（网关没有这个接口）—— 那是 QQ App 里的设置，
+         要改只能让人在 QQ 里给这个号设置。你可以用 qq_send_poke 去戳别人。
+ 
++      【看机器状态】（2026-12-18 新增）
++      · 主人问「电脑卡不卡」「内存还够吗」「负载多少」→ 用 host_stats()（只读）：
++        会回 CPU 使用率、内存占用、负载、磁盘、运行时长。
++
+       【看别人的资料 / 名片赞】（2026-12-12 新增）
+       · 想看某个人什么来头：qq_profile(QQ号) 看昵称/性别/年龄/等级/签名；
+         qq_avatar(QQ号) 直接看头像（能真的看到）。
+--- a/profiles/web/cordis.patch.yml
++++ b/profiles/web/cordis.patch.yml
+@@ -18,6 +18,13 @@
+       - istoreos.tail9fd4a6.ts.net:8080
+       - istoreos:8080
+ 
++# 图片限额（2026-12-18）：DSH 默认会把 >4MP / >4MB 的图自动压小，
++# 提高后小鱼能看到更大更清楚的图（8MP / 8MB，原图不超过这两个值就不压缩）。
++- id: attachment-local
++  config:
++    normalizedImageMaxPixels: 8388608
++    normalizedImageMaxBytes: 8388608
++
+ # === qq-bridge MCP BEGIN ===
+ # 由 scripts/setup-dsh.mjs 维护；这段区块会被整体替换，请勿手工编辑内部条目。
+ - insert:

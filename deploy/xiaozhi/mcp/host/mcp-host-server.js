@@ -21,6 +21,7 @@
 // 永不安装、复制、打包或自动部署 SnowLuma 及其原生组件，也不程序化启停其进程。
 // 用户在 QQ 侧不可用时得到的应该是**可操作的提示**（"请自行启动 SnowLuma"），而不是被代劳。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -72,6 +73,83 @@ async function gatewayInfo() {
 }
 
 const server = new McpServer({ name: 'snowluma-host', version: '0.2.0-r4' });
+
+server.tool(
+  'host_stats',
+  '查看这台机器（宿主）当前的 CPU 使用率、内存占用、负载、磁盘和运行时长——只读。' +
+    '主人问「电脑卡不卡」「内存还够吗」时用。数据来自 /proc 与 cgroup。',
+  {},
+  async () => {
+    try {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const mb = (n) => (n / 1024 / 1024);
+      const gb = (n) => (n / 1024 / 1024 / 1024);
+      const readCpu = () => {
+        const line = fs.readFileSync('/proc/stat', 'utf8').split('\n').find((l) => l.startsWith('cpu '));
+        const p = line.trim().split(/\s+/).slice(1).map(Number);
+        const idle = (p[3] || 0) + (p[4] || 0);
+        const total = p.reduce((a, b) => a + b, 0);
+        return { idle, total };
+      };
+      let cgCpu = 0, cgCpu1 = 0;
+      try {
+        const m = fs.readFileSync('/sys/fs/cgroup/cpu.stat', 'utf8').match(/usage_usec\s+(\d+)/);
+        cgCpu1 = m ? Number(m[1]) : 0;
+      } catch {}
+      const t0 = Date.now();
+      const c1 = readCpu();
+      await sleep(300);
+      const c2 = readCpu();
+      const t1 = Date.now();
+      const dTotal = c2.total - c1.total;
+      const cpuPct = dTotal > 0 ? Math.max(0, Math.min(100, 100 * (1 - (c2.idle - c1.idle) / dTotal))) : 0;
+      try {
+        const m = fs.readFileSync('/sys/fs/cgroup/cpu.stat', 'utf8').match(/usage_usec\s+(\d+)/);
+        const now = m ? Number(m[1]) : cgCpu1;
+        cgCpu = Math.max(0, Math.min(100 * os.cpus().length, 100 * (now - cgCpu1) / Math.max(1, (t1 - t0) * 1000)));
+        cgCpu = Math.round(cgCpu / os.cpus().length * 10) / 10; // 折算成"单核百分比"
+      } catch {}
+      let mem = {};
+      try {
+        for (const line of fs.readFileSync('/proc/meminfo', 'utf8').split('\n')) {
+          const parts = line.split(/:\s+/);
+          if (parts.length === 2) mem[parts[0]] = parseFloat(parts[1]);
+        }
+      } catch {}
+      const memTotal = (mem.MemTotal || 0) * 1024;
+      const memAvail = ((mem.MemAvailable ?? mem.MemFree ?? 0)) * 1024;
+      const memUsed = Math.max(0, memTotal - memAvail);
+      const swapTotal = (mem.SwapTotal || 0) * 1024;
+      const swapFree = (mem.SwapFree || 0) * 1024;
+      let cgroupMem = null;
+      try {
+        const cur = Number(fs.readFileSync('/sys/fs/cgroup/memory.current', 'utf8').trim());
+        const maxRaw = fs.readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim();
+        cgroupMem = { used: cur, max: maxRaw === 'max' ? null : Number(maxRaw) };
+      } catch {}
+      let disk = null;
+      try {
+        const s = fs.statfsSync('/');
+        const total = s.blocks * s.bsize;
+        const free = s.bavail * s.bsize;
+        disk = { total, free, usedPct: total > 0 ? 100 * (total - free) / total : 0 };
+      } catch {}
+      const la = os.loadavg();
+      const lines = [
+        `CPU：${cpuPct.toFixed(1)}%（${os.cpus().length} 核）  负载：${la.map((x) => x.toFixed(2)).join(' / ')}（1/5/15 分钟）`,
+        `内存：${gb(memUsed).toFixed(2)} GB / ${gb(memTotal).toFixed(2)} GB（${memTotal ? (100 * memUsed / memTotal).toFixed(1) : 0}%）；可用 ${gb(memAvail).toFixed(2)} GB`,
+      ];
+      if (swapTotal > 0) lines.push(`Swap：${gb(swapTotal - swapFree).toFixed(2)} GB / ${gb(swapTotal).toFixed(2)} GB`);
+      if (cgroupMem) lines.push(`容器 dsh 内存：${mb(cgroupMem.used).toFixed(0)} MB${cgroupMem.max ? ` / ${mb(cgroupMem.max).toFixed(0)} MB` : ''}`);
+      if (disk) lines.push(`磁盘 /：已用 ${gb(disk.total - disk.free).toFixed(1)} GB / ${gb(disk.total).toFixed(1)} GB（${disk.usedPct.toFixed(1)}%）；剩 ${gb(disk.free).toFixed(1)} GB`);
+      const up = os.uptime();
+      lines.push(`运行时长：${(up / 3600).toFixed(1)} 小时`);
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
+    } catch (error) {
+      return { content: [{ type: 'text', text: `读系统状态失败：${error?.message ?? error}` }], isError: true };
+    }
+  }
+);
 
 server.tool(
   'snowluma_status',
