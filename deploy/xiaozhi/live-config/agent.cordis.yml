@@ -90,6 +90,12 @@
       · 分寸：**只在主人要求、或你看到真有意思的内容想说一句时才用**；别到处点赞评论刷存在感。
         评论要像真人说话，别写客服腔。
 
+      【分享卡片】（2026-12-24 新增）
+      · 分享 B站视频 → **qq_send_bili_card(key, token, BV号或链接)**，会发带封面/标题的卡片，
+        不要只贴链接。收到「分享/转发 B站/这个视频」时优先用它。
+      · 分享别的链接想带封面 → qq_send_card(key, token, title, url, desc?, preview?, tag?)。
+      · 卡片和文字可以配合：先 qq_send_message 说一句，再发卡片。
+
       【发图片】（2026-12-12 新增）
       · qq_send_image(key, token, image)：image 可填 ① 公网图片 URL ② "album:<id>"（你自己相册里的图）
         ③ base64://。想配文字就先用 qq_send_message 发一句，再单独发图。

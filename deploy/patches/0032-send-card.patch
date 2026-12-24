@@ -1,0 +1,275 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -7332,6 +7332,132 @@
+         // 发一张普通图片（不是收藏表情）。2026-12-12：她原本没有任何发图工具。
+         // 走和表情/文本同一条 sendChain，保证"先文字后图"的顺序不被并发打乱；
+         // 防护与表情一致（agent token / 模式 / 白名单 / 静默 / 频率）。
++        // 发送 QQ 分享卡片（json / lightApp，2026-12-24）。
++        // 为什么加：她转发 B站时只能贴链接 —— qq_send_message 只发文本段，
++        // 而 QQ 卡片是 json 消息段（com.tencent.structmsg / news），
++        // SnowLuma 已支持出站 json 段（makeJsonElem -> lightApp），只是我们没暴露。
++        if (req.method === 'POST' && url.pathname === '/api/socialV2/send-card') {
++          const body = await readBody();
++          const key = String(body.key ?? '').trim();
++          if (!key) { sendJson({ ok: false, error: 'key 不能为空' }, 400); return; }
++          if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
++          if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
++          if (req.headers['x-agent-token'] && !v2ToolEnabled('sendCard')) { sendJson({ ok: false, error: '工具未启用：qq_send_card' }, 403); return; }
++          if (currentMode !== 'reserved2') { sendJson({ ok: false, error: '该接口仅 reserved2 模式可用' }, 403); return; }
++          if (!req.headers['x-agent-token']) { sendJson({ ok: false, error: 'reserved2 模式发送必须携带 agent token' }, 403); return; }
++          const km = /^(group|private):(\d+)$/.exec(key);
++          if (!km) { sendJson({ ok: false, error: 'key 格式应为 group:群号 或 private:QQ号' }, 400); return; }
++          const kind = km[1];
++          const id = Number(km[2]);
++          if (!Number.isFinite(id) || id <= 0 || !modeAllowed(key, kind, id, cfg, currentMode)) {
++            sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return;
++          }
++          if (shouldBlockSilentReply(key)) { sendJson({ ok: false, error: '静默模式已开启，当前不允许发送' }, 403); return; }
++          // 卡片体必须是 JSON 对象（字符串也行）
++          const rawCard = body.card;
++          let cardText = '';
++          try {
++            if (typeof rawCard === 'string') cardText = rawCard.trim();
++            else if (rawCard && typeof rawCard === 'object') cardText = JSON.stringify(rawCard);
++          } catch {}
++          if (!cardText) { sendJson({ ok: false, error: 'card 不能为空（JSON 对象或 JSON 字符串）' }, 400); return; }
++          if (cardText.length > 20000) { sendJson({ ok: false, error: '卡片数据过长（>20KB）' }, 400); return; }
++          let parsedCard;
++          try { parsedCard = JSON.parse(cardText); } catch { sendJson({ ok: false, error: 'card 必须是合法 JSON' }, 400); return; }
++          if (!parsedCard || typeof parsedCard !== 'object' || Array.isArray(parsedCard)) {
++            sendJson({ ok: false, error: 'card 必须是 JSON 对象' }, 400); return;
++          }
++          // 兜底：卡片标题（用于记录进 recentMessages 与日志）
++          const cardTitle = String(
++            body.title
++            || parsedCard?.prompt
++            || parsedCard?.meta?.news?.title
++            || parsedCard?.meta?.detail_1?.title
++            || parsedCard?.desc
++            || '分享卡片'
++          ).slice(0, 60);
++
++          const sendCfg = cfg.socialV2?.send ?? {};
++          const nowC = Date.now();
++          try {
++            const stC = getSocialV2State(key);
++            const fishBlockC = fishGuardSendBlock(key, stC);
++            if (fishBlockC) { sendJson({ ok: false, error: fishBlockC.error }, 403); return; }
++            const tokenBlockC = tokenGuardSendBlock(key, stC, 1);
++            if (tokenBlockC) { sendJson({ ok: false, error: tokenBlockC.error }, 429); return; }
++            const maxPerMinute = Number(sendCfg.maxSendPerMinute) || 0;
++            const maxPerHour = Number(sendCfg.maxSendPerHour) || 0;
++            const recentMinute = (stC.sendTimes || []).filter((t) => nowC - t < 60000).length;
++            const recentHour = (stC.sendTimes || []).filter((t) => nowC - t < 3600000).length;
++            if ((maxPerMinute > 0 && recentMinute + 1 > maxPerMinute) || (maxPerHour > 0 && recentHour + 1 > maxPerHour)) {
++              sendJson({ ok: false, error: '发送频率超限，请稍后再试' }, 429); return;
++            }
++            stC.sendTimes.push(nowC);
++            if (stC.sendTimes.length > 500) stC.sendTimes = stC.sendTimes.slice(-500);
++
++            const segments = [];
++            if (body.replyToMessageId !== undefined && body.replyToMessageId !== null && String(body.replyToMessageId).trim() !== '') {
++              segments.push({ type: 'reply', data: { id: String(body.replyToMessageId).trim() } });
++            }
++            segments.push({ type: 'json', data: { data: cardText } });
++            const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
++            const params = kind === 'private' ? { user_id: id, message: segments } : { group_id: id, message: segments };
++            const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
++
++            let resolveSend, rejectSend;
++            const sendResult = new Promise((resolve, reject) => { resolveSend = resolve; rejectSend = reject; });
++            sendChain = sendChain.then(async () => {
++              try {
++                await sleep(randInt(400, 1200));
++                const res = await fetch(`${httpUrl}/${action}`, {
++                  method: 'POST',
++                  headers: {
++                    'content-type': 'application/json',
++                    ...(cfg.snowluma?.accessToken ? { authorization: `Bearer ${cfg.snowluma.accessToken}` } : {}),
++                  },
++                  body: JSON.stringify(params),
++                  signal: AbortSignal.timeout(30000),
++                });
++                const rb = await res.json().catch(() => ({}));
++                if (!res.ok || rb.status !== 'ok' || rb.retcode !== 0) {
++                  throw new Error(`OneBot ${action} 失败: ${rb.wording || rb.retcode || res.status}`);
++                }
++                resolveSend(rb.data);
++              } catch (error) { rejectSend(error); }
++            });
++            const sentData = await sendResult;
++            const messageId = sentData?.message_id ?? null;
++
++            stC.recentMessages.push({
++              messageId: messageId ? String(messageId) : null,
++              sender: '我', text: `[卡片] ${cardTitle}`, plain: `[卡片] ${cardTitle}`,
++              quoteTargetIsSelf: false, isOwner: true, ownerLabel: '我', isSelf: true,
++              media: [], hasMedia: false, forwardIds: [], hasForward: false, time: Date.now(),
++            });
++            const recentLimit = Number(cfg.socialV2?.context?.recentLimit) || 100;
++            if (stC.recentMessages.length > recentLimit) stC.recentMessages.splice(0, stC.recentMessages.length - recentLimit);
++            stC.lastAiReplyAt = nowC;
++            stC.lastActionAt = nowC;
++            stC.wakeConfig.noActionCount = 0;
++            stC.preSleepWaitSatisfiedAt = 0;
++            stC.preSleepWaitObservedAt = 0;
++            stC.preSleepWaitAccumMs = 0;
++            saveSocialV2State();
++            scheduleReplyCheckV2(key);
++            log(`[card] 工具发送卡片 ${key}: ${cardTitle}`);
++            appendActivity(`${key} [card] 工具发送卡片：${cardTitle}`);
++            sendJson({ ok: true, key, messageId, title: cardTitle });
++          } catch (error) {
++            const stC = getSocialV2State(key);
++            const idxC = stC.sendTimes.indexOf(nowC);
++            if (idxC >= 0) stC.sendTimes.splice(idxC, 1);
++            saveSocialV2State();
++            log(`[card] 工具发送卡片失败 ${key}: ${error?.message ?? error}`);
++            sendJson({ ok: false, error: `发送卡片失败：${error?.message ?? error}` }, 500);
++          }
++          return;
++        }
++
+         if (req.method === 'POST' && url.pathname === '/api/socialV2/send-image') {
+           const body = await readBody();
+           const key = String(body.key ?? '').trim();
+--- a/src/mcp-qq.js
++++ b/src/mcp-qq.js
+@@ -1880,6 +1880,122 @@
+   },
+ );
+ 
++// ── 分享卡片（B站 / 链接卡片）2026-12-24 ──────────────────────────────
++// 她原来只能贴链接；QQ 的卡片是 json 消息段。桥接 /api/socialV2/send-card 负责发送，
++// 这里负责拼 B站/新闻卡片的数据（structmsg news）。
++function normalizeBiliCover(url) {
++  let s = String(url || '').trim();
++  if (!s) return '';
++  if (s.startsWith('//')) s = 'https:' + s;
++  return s.replace(/^http:\/\//i, 'https://');
++}
++function extractBvid(text) {
++  const m = /(BV[0-9A-Za-z]{10})/.exec(String(text || ''));
++  return m ? m[1] : '';
++}
++function buildNewsCard({ title, desc, url, preview, tag = '哔哩哔哩', uin = 0, ctime = 0 }) {
++  const t = String(title || '').slice(0, 80);
++  return {
++    app: 'com.tencent.structmsg',
++    desc: '新闻',
++    view: 'news',
++    ver: '0.0.0.1',
++    prompt: `[分享]${t}`,
++    meta: {
++      news: {
++        app_type: 1,
++        appid: 100951776,
++        ctime: Number(ctime) || Math.floor(Date.now() / 1000),
++        desc: String(desc || '').slice(0, 120),
++        jumpUrl: String(url || ''),
++        preview: String(preview || ''),
++        tag: String(tag || ''),
++        title: t,
++        uin: Number(uin) || 0,
++        viewType: 1,
++      },
++    },
++  };
++}
++
++server.tool(
++  'qq_send_bili_card',
++  '把 B站视频以**卡片**形式发给对方（标题 + 封面 + 简介，点开就是视频）。' +
++    '分享 B站时优先用它，不要只贴链接。bvid_or_url 可以是 BV 号或完整链接。',
++  {
++    key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
++    token: z.string().describe('会话令牌'),
++    bvid_or_url: z.string().describe('B站 BV 号（如 BV1xx411c7mD）或视频链接'),
++  },
++  async ({ key, token, bvid_or_url }) => {
++    try {
++      const bvid = extractBvid(bvid_or_url);
++      if (!bvid) throw new Error('没识别出 BV 号（要 BVxxxxxxxxxx 或带它的链接）');
++      const r = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
++        headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36', referer: 'https://www.bilibili.com/' },
++        signal: AbortSignal.timeout(15000),
++      });
++      const j = await r.json();
++      if (j.code !== 0 || !j.data) throw new Error(j.message || 'B站接口没有返回数据');
++      const d = j.data;
++      let uin = 0;
++      try { const info = await onebot('get_login_info'); uin = Number(info?.user_id) || 0; } catch {}
++      const minutes = Math.floor((Number(d.duration) || 0) / 60);
++      const desc = (d.desc && String(d.desc).trim()) ? String(d.desc).replace(/\s+/g, ' ').slice(0, 80)
++        : `${d.owner?.name || '哔哩哔哩'} · ${Number(d.stat?.view) || 0} 播放`;
++      const card = buildNewsCard({
++        title: d.title,
++        desc,
++        url: `https://www.bilibili.com/video/${bvid}`,
++        preview: normalizeBiliCover(d.pic),
++        tag: '哔哩哔哩',
++        uin,
++        ctime: d.pubdate,
++      });
++      const data = await agentApi('/api/socialV2/send-card', {
++        method: 'POST',
++        body: JSON.stringify({ key, card }),
++        headers: { 'x-agent-token': token },
++        timeoutMs: 60000,
++      });
++      return { content: [{ type: 'text', text: `B站卡片已发出：${String(d.title || '').slice(0, 40)}（${minutes} 分钟，${bvid}，messageId=${data?.messageId ?? '?'}）` }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `发 B站卡片失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
++server.tool(
++  'qq_send_card',
++  '发一张带封面图/标题/简介的**链接分享卡片**（QQ 的 news 卡片）。' +
++    '用于 B站以外的链接、或者想自定义卡片内容时；B站视频优先用 qq_send_bili_card 自动抓信息。',
++  {
++    key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
++    token: z.string().describe('会话令牌'),
++    title: z.string().describe('卡片标题'),
++    url: z.string().describe('点开卡片跳转的链接'),
++    desc: z.string().optional().describe('卡片简介'),
++    preview: z.string().optional().describe('封面图 URL（https）'),
++    tag: z.string().optional().describe('来源标签，如 哔哩哔哩'),
++  },
++  async ({ key, token, title, url, desc, preview, tag }) => {
++    try {
++      let uin = 0;
++      try { const info = await onebot('get_login_info'); uin = Number(info?.user_id) || 0; } catch {}
++      const card = buildNewsCard({ title, desc, url, preview, tag: tag || '', uin });
++      const data = await agentApi('/api/socialV2/send-card', {
++        method: 'POST',
++        body: JSON.stringify({ key, card }),
++        headers: { 'x-agent-token': token },
++        timeoutMs: 60000,
++      });
++      return { content: [{ type: 'text', text: `卡片已发出（messageId=${data?.messageId ?? '?'}）` }] };
++    } catch (error) {
++      return { content: [{ type: 'text', text: `发卡片失败：${error?.message ?? error}` }], isError: true };
++    }
++  },
++);
++
+ server.tool(
+   'qq_send_image',
+   '发一张图片到会话（普通图片，不是收藏表情）。image 可以填：① 公网图片 URL；' +
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -90,6 +90,12 @@
+       · 分寸：**只在主人要求、或你看到真有意思的内容想说一句时才用**；别到处点赞评论刷存在感。
+         评论要像真人说话，别写客服腔。
+ 
++      【分享卡片】（2026-12-24 新增）
++      · 分享 B站视频 → **qq_send_bili_card(key, token, BV号或链接)**，会发带封面/标题的卡片，
++        不要只贴链接。收到「分享/转发 B站/这个视频」时优先用它。
++      · 分享别的链接想带封面 → qq_send_card(key, token, title, url, desc?, preview?, tag?)。
++      · 卡片和文字可以配合：先 qq_send_message 说一句，再发卡片。
++
+       【发图片】（2026-12-12 新增）
+       · qq_send_image(key, token, image)：image 可填 ① 公网图片 URL ② "album:<id>"（你自己相册里的图）
+         ③ base64://。想配文字就先用 qq_send_message 发一句，再单独发图。
