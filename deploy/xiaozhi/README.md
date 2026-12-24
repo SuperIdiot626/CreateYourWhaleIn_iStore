@@ -993,3 +993,18 @@ qzone_like / qzone_unlike(tid)   → 同理
 
 > 设计取舍：**宁可报错也不猜**。猜错只会得到一个"内容已删除"的假错误，
 > 比直接告诉它"我不知道这是谁的说说，先拉一次对方空间"更难排查。
+
+## 2026-12-24 补充：B站卡片再试一轮（结论：仍不可行）
+
+| 尝试 | 结果 |
+|---|---|
+| `com.tencent.structmsg` news（自己拼标题/封面/链接） | QQ 换成文本「发送者版本过低，无法展示内容」 |
+| 抄官方 B站小程序卡模板（改 title/preview/url） | 返回 message_id 但**收方收不到**（服务端静默丢弃） |
+| 网关 `send_tuwen_ark` | 拒：`OIDB 901501 rule type not match appid` |
+| 网关 `get_mini_app_ark(type=bili)` 原样发 | 卡片能显示，**点开提示「小程序内测中」** |
+
+与 `surfcore/docs/PITFALLS.md` #24（2026-10-23）一致：B站官方卡是 B站 App 经 QQ SDK 签名的整包，
+第三方发送端改字段会被丢弃、原样发点开是坏页面。
+
+**最终做法**：`qq_send_bili_card` = **一条消息：封面图 + 「【B站】标题 + 链接」**（图片+文字同气泡，
+链接可点）。`qq_send_card` 同理。不要再尝试拼 json 卡片。
