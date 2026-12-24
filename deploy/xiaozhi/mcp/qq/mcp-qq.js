@@ -1960,8 +1960,10 @@ function buildNewsCard({ title, desc, url, preview, tag = '哔哩哔哩', uin = 
 
 server.tool(
   'qq_send_bili_card',
-  '把 B站视频以**卡片**形式发给对方（标题 + 封面 + 简介，点开就是视频）。' +
-    '分享 B站时优先用它，不要只贴链接。bvid_or_url 可以是 BV 号或完整链接。',
+  '把 B站视频分享给对方：**先发封面图，再发「【B站】标题 + 链接」**。' +
+    '分享 B站时用它。注：QQ 普通号发不了真卡片（structmsg 会变「版本过低」，小程序卡会被静默丢弃，' +
+    '踩坑档案 #24 已穷举过）——这是目前最稳、最接近卡片的形式，别再拼 json 卡片。' +
+    'bvid_or_url 可以是 BV 号或完整视频链接。',
   {
     key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
     token: z.string().describe('会话令牌'),
@@ -1978,25 +1980,31 @@ server.tool(
       const j = await r.json();
       if (j.code !== 0 || !j.data) throw new Error(j.message || 'B站接口没有返回数据');
       const d = j.data;
-      let uin = 0;
-      let nick = '';
-      try { const info = await onebot('get_login_info'); uin = Number(info?.user_id) || 0; nick = String(info?.nickname || ''); } catch {}
       const minutes = Math.floor((Number(d.duration) || 0) / 60);
-      const card = buildBiliMiniAppCard({
-        title: d.title,
-        desc: d.title,
-        preview: normalizeBiliCover(d.pic),
-        url: `https://www.bilibili.com/video/${bvid}`,
-        uin,
-        nick,
-      });
-      const data = await agentApi('/api/socialV2/send-card', {
+      const videoUrl = `https://www.bilibili.com/video/${bvid}`;
+      // ① 先发封面图（失败不阻断：至少还有文字链接）
+      let coverOk = false;
+      try {
+        const cover = normalizeBiliCover(d.pic);
+        if (cover) {
+          await agentApi('/api/socialV2/send-image', {
+            method: 'POST',
+            body: JSON.stringify({ key, image: cover }),
+            headers: { 'x-agent-token': token },
+            timeoutMs: 60000,
+          });
+          coverOk = true;
+        }
+      } catch {}
+      // ② 再发文字：标题 + 链接（QQ 能点开）
+      const line = `【B站】${String(d.title || '').trim()}\n${videoUrl}`;
+      await agentApi('/api/socialV2/send-message', {
         method: 'POST',
-        body: JSON.stringify({ key, card }),
+        body: JSON.stringify({ key, messages: [line] }),
         headers: { 'x-agent-token': token },
         timeoutMs: 60000,
       });
-      return { content: [{ type: 'text', text: `B站卡片已发出：${String(d.title || '').slice(0, 40)}（${minutes} 分钟，${bvid}，messageId=${data?.messageId ?? '?'}）` }] };
+      return { content: [{ type: 'text', text: `B站视频已分享（${coverOk ? '封面图 + ' : ''}文字：${String(d.title || '').slice(0, 40)}，${minutes} 分钟，${bvid}）。注：QQ 普通号发不了真卡片，这是最稳的形式。` }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `发 B站卡片失败：${error?.message ?? error}` }], isError: true };
     }
@@ -2005,9 +2013,9 @@ server.tool(
 
 server.tool(
   'qq_send_card',
-  '发一张带封面图/标题/简介的**链接分享卡片**（QQ 的 news 卡片）。' +
-    '用于 B站以外的链接、或者想自定义卡片内容时；B站视频优先用 qq_send_bili_card 自动抓信息。' +
-    '如果 QQ 显示「发送者版本过低」，说明 news 模板这种普通号发不出去 —— 这种情况改用 qq_send_message 发链接，或 B站用 qq_send_bili_card（官方小程序模板）。',
+  '分享一个链接给对方：**有封面图就先发封面图，再发「【来源】标题 + 链接」**。' +
+    '用于 B站以外的链接。注意：QQ 普通号发不了真卡片（news 卡片会显示「版本过低」，小程序卡会被静默丢弃），' +
+    '所以这里不拼 JSON 卡片，直接发图片 + 文字链接（链接可点）。B站视频优先用 qq_send_bili_card。',
   {
     key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
     token: z.string().describe('会话令牌'),
@@ -2019,16 +2027,26 @@ server.tool(
   },
   async ({ key, token, title, url, desc, preview, tag }) => {
     try {
-      let uin = 0;
-      try { const info = await onebot('get_login_info'); uin = Number(info?.user_id) || 0; } catch {}
-      const card = buildNewsCard({ title, desc, url, preview, tag: tag || '', uin });
-      const data = await agentApi('/api/socialV2/send-card', {
+      let coverOk = false;
+      if (preview) {
+        try {
+          await agentApi('/api/socialV2/send-image', {
+            method: 'POST',
+            body: JSON.stringify({ key, image: String(preview) }),
+            headers: { 'x-agent-token': token },
+            timeoutMs: 60000,
+          });
+          coverOk = true;
+        } catch {}
+      }
+      const line = `【${String(tag || '分享')}】${String(title || '').trim()}\n${String(url || '').trim()}`;
+      await agentApi('/api/socialV2/send-message', {
         method: 'POST',
-        body: JSON.stringify({ key, card }),
+        body: JSON.stringify({ key, messages: [line] }),
         headers: { 'x-agent-token': token },
         timeoutMs: 60000,
       });
-      return { content: [{ type: 'text', text: `卡片已发出（messageId=${data?.messageId ?? '?'}）` }] };
+      return { content: [{ type: 'text', text: `已分享${coverOk ? '（封面图 + 标题链接）' : '（标题链接）'}。注：QQ 普通号发不了真卡片。` }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `发卡片失败：${error?.message ?? error}` }], isError: true };
     }
