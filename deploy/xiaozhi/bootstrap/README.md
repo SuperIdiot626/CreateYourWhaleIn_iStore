@@ -71,3 +71,16 @@ docker exec dsh sh -c 'tail -1 /root/.dsh/surfcore/state/bridge.log'
 
 - profile / preset / restrict 的改动都自动备份在 `/root/.dsh/backups/*.bak-install-*`。
 - 数据（相册/本子/记忆）不受脚本影响。
+## 七、聊天历史归档（宿主侧，一次性）
+
+qq_history 读的是长期归档 state/chat-archive/<key>.jsonl；它由宿主 cron 的
+chat-archive-sync.py 从 SnowLuma 的本地库（/app/data/data/<uin>/messages.db）每 2 分钟同步。
+新机器上：
+
+  1. 把 deploy/xiaozhi/scripts/chat-archive-sync.py 放到宿主 /mnt/sata<n>/dsh/home/surfcore/chat-archive-sync.py
+  2. 首次全量跑一次：python3 .../chat-archive-sync.py 0
+  3. 加 cron：*/2 * * * * python3 .../chat-archive-sync.py 180 >/dev/null 2>&1
+  4. 脚本里的 ARCHIVE_DIR / DB_GLOB 按新机器的实际路径改一下
+
+> 为什么需要它：SnowLuma 的 get_friend_msg_history 走 QQ 服务端漫游，只能回约一天
+>（C2C 的 message_seq 是发送方各自编号，锚点翻页会断）；本地 messages.db 才有完整历史。

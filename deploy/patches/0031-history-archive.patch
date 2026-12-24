@@ -1,0 +1,222 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -5881,12 +5881,21 @@
+           sendJson({ ok: true, key, unreadCount: st.unread.length, ...(stickerMatch ? { stickerMatch } : {}), messages, readThroughSeq });
+           return;
+         }
+-        // 历史消息（2026-12-18）：让她能翻更早的聊天记录。
+-        // 本地 recentMessages 只留最近 ~100 条；更早的走网关的
+-        // get_friend_msg_history / get_group_msg_history（从服务器拉，可翻页）。
++        // 历史消息（2026-12-18 初版；2026-12-24 改为**读长期归档**）
++        //
++        // 为什么改：网关 get_friend_msg_history 走 QQ 服务端漫游，只能回到约一天前
++        // （实测 12/24 翻到 12/23 22:10 就断——C2C 的 message_seq 是**发送方各自编号**，
++        // 锚点翻页越过边界就拿不到更早的了）。
++        // 但 SnowLuma 本地 messages.db 有完整历史（11/1 起 3800+ 条）。
++        // 宿主 cron 的 chat-archive-sync.py 把它导出到 state/chat-archive/<key>.jsonl，
++        // 这里直接读归档；读不到再回退到网关接口（原来的逻辑）。
+         if (req.method === 'GET' && url.pathname === '/api/socialV2/history') {
+           const key = String(url.searchParams.get('key') ?? '').trim();
+-          const count = Math.min(100, Math.max(1, Number(url.searchParams.get('count')) || 30));
++          const count = Math.min(200, Math.max(1, Number(url.searchParams.get('count')) || 30));
++          const rawBt = url.searchParams.get('beforeTime') ?? url.searchParams.get('before_time') ?? '';
++          let beforeTime = Number(rawBt);
++          if (!Number.isFinite(beforeTime) || beforeTime <= 0) beforeTime = 0;
++          else if (beforeTime < 1e12) beforeTime *= 1000; // 允许传秒
+           const messageId = String(url.searchParams.get('messageId') ?? url.searchParams.get('message_id') ?? '').trim();
+           const token = String(req.headers['x-agent-token'] ?? '').trim();
+           const km = /^(group|private):(\d+)$/.exec(key);
+@@ -5901,39 +5910,116 @@
+           }
+           if (token && !agentTokenOk(key, token)) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
+           if (token && !v2ToolEnabled('getHistory')) { sendJson({ ok: false, error: '工具未启用：qq_history' }, 403); return; }
++
++          const toMsg = (r) => ({
++            messageId: r.id ?? null,
++            time: r.t ? new Date(r.t).toLocaleString('zh-CN', { hour12: false }) : '',
++            timeMs: r.t || 0,
++            sender: r.from || '',
++            senderId: r.fromId != null ? String(r.fromId) : null,
++            isSelf: !!r.self,
++            text: String(r.text || '').slice(0, 500),
++            hasImage: !!r.img,
++          });
++
++          let rows = [];
++          let source = 'archive';
+           try {
+-            const params = kind === 'group'
+-              ? { group_id: id, count, ...(messageId ? { message_id: messageId } : {}) }
+-              : { user_id: id, count, ...(messageId ? { message_id: messageId } : {}) };
+-            const action = kind === 'group' ? 'get_group_msg_history' : 'get_friend_msg_history';
+-            const data = await bot.raw(action, params);
+-            const rawList = Array.isArray(data) ? data
+-              : (Array.isArray(data?.messages) ? data.messages : (Array.isArray(data?.message) ? data.message : []));
+-            const messages = [];
+-            for (const mm of rawList) {
+-              const sender = mm?.sender || {};
+-              const senderId = sender.user_id ?? mm?.user_id ?? null;
+-              const text = await segmentsToText(mm?.message, { includeReply: false });
+-              let hasImage = false;
+-              try { hasImage = Array.isArray(mm?.message) && mm.message.some((x) => x?.type === 'image' || x?.type === 'mface'); } catch {}
+-              const t = Number(mm?.time || 0);
+-              messages.push({
+-                messageId: mm?.message_id ?? null,
+-                time: t ? new Date(t * 1000).toLocaleString('zh-CN', { hour12: false }) : '',
+-                timeMs: t ? t * 1000 : null,
+-                sender: sender.card || sender.nickname || (senderId != null ? String(senderId) : ''),
+-                senderId: senderId != null ? String(senderId) : null,
+-                isSelf: senderId != null && String(senderId) === String(selfUserId),
+-                text: String(text || '').slice(0, 500),
+-                hasImage,
+-              });
++            const archiveFile = path.join(STATE_DIR, 'chat-archive', `${kind}_${id}.jsonl`);
++            if (fs.existsSync(archiveFile)) {
++              const stt = fs.statSync(archiveFile);
++              if (!chatArchiveCache || chatArchiveCache.file !== archiveFile || chatArchiveCache.mtime !== stt.mtimeMs) {
++                const lines = fs.readFileSync(archiveFile, 'utf8').split('\n');
++                const arr = [];
++                for (const line of lines) {
++                  if (!line.trim()) continue;
++                  try { arr.push(JSON.parse(line)); } catch {}
++                }
++                chatArchiveCache = { file: archiveFile, mtime: stt.mtimeMs, rows: arr };
++              }
++              rows = chatArchiveCache.rows.slice();
+             }
+-            sendJson({ ok: true, key, count: messages.length, messages });
+-          } catch (error) {
+-            sendJson({ ok: false, error: `读取历史失败：${error?.message ?? error}` }, 500);
++          } catch (e) { log(`[history] 读归档失败：${e?.message ?? e}`); }
++
++          // 归档由 cron 每 2 分钟同步一次：无 beforeTime 时用网关补最近一小段
++          if (!beforeTime && !messageId) {
++            try {
++              const action = kind === 'group' ? 'get_group_msg_history' : 'get_friend_msg_history';
++              const params = kind === 'group' ? { group_id: id, count: 20 } : { user_id: id, count: 20 };
++              const data = await bot.raw(action, params);
++              const rawList = Array.isArray(data) ? data
++                : (Array.isArray(data?.messages) ? data.messages : (Array.isArray(data?.message) ? data.message : []));
++              const known = new Set(rows.map((r) => String(r.id)));
++              for (const mm of rawList) {
++                const mid = mm?.message_id;
++                if (mid != null && known.has(String(mid))) continue;
++                const t = Number(mm?.time || 0) * 1000;
++                const sender = mm?.sender || {};
++                const senderId = sender.user_id ?? mm?.user_id ?? null;
++                const text = await segmentsToText(mm?.message, { includeReply: false });
++                let hasImage = false;
++                try { hasImage = Array.isArray(mm?.message) && mm.message.some((x) => x?.type === 'image' || x?.type === 'mface'); } catch {}
++                if (t > 0) rows.push({
++                  id: mid ?? null, t,
++                  from: sender.card || sender.nickname || (senderId != null ? String(senderId) : ''),
++                  fromId: senderId != null ? String(senderId) : null,
++                  self: senderId != null && String(senderId) === String(selfUserId),
++                  text, img: hasImage,
++                });
++              }
++              rows.sort((a, c) => a.t - c.t);
++            } catch (e) { log(`[history] 网关补最近失败：${e?.message ?? e}`); }
+           }
++
++          if (!rows.length) {
++            // 没有归档（老环境）→ 回退到网关原来的接口
++            source = 'gateway';
++            try {
++              const action = kind === 'group' ? 'get_group_msg_history' : 'get_friend_msg_history';
++              const params = kind === 'group'
++                ? { group_id: id, count, ...(messageId ? { message_id: messageId } : {}) }
++                : { user_id: id, count, ...(messageId ? { message_id: messageId } : {}) };
++              const data = await bot.raw(action, params);
++              const rawList = Array.isArray(data) ? data
++                : (Array.isArray(data?.messages) ? data.messages : (Array.isArray(data?.message) ? data.message : []));
++              for (const mm of rawList) {
++                const sender = mm?.sender || {};
++                const senderId = sender.user_id ?? mm?.user_id ?? null;
++                const text = await segmentsToText(mm?.message, { includeReply: false });
++                let hasImage = false;
++                try { hasImage = Array.isArray(mm?.message) && mm.message.some((x) => x?.type === 'image' || x?.type === 'mface'); } catch {}
++                rows.push({
++                  id: mm?.message_id ?? null, t: Number(mm?.time || 0) * 1000,
++                  from: sender.card || sender.nickname || (senderId != null ? String(senderId) : ''),
++                  fromId: senderId != null ? String(senderId) : null,
++                  self: senderId != null && String(senderId) === String(selfUserId),
++                  text, img: hasImage,
++                });
++              }
++              rows.sort((a, c) => a.t - c.t);
++            } catch (error) {
++              sendJson({ ok: false, error: `读取历史失败：${error?.message ?? error}` }, 500);
++              return;
++            }
++          }
++
++          // messageId 兼容：找到它的时间作为 beforeTime
++          if (!beforeTime && messageId) {
++            const hit = rows.find((r) => String(r.id) === messageId);
++            if (hit) beforeTime = hit.t;
++          }
++          if (beforeTime > 0) rows = rows.filter((r) => r.t < beforeTime);
++          rows.sort((a, c) => a.t - c.t);
++          const slice = rows.slice(-count);
++          const msgs = slice.map(toMsg);
++          sendJson({
++            ok: true, key, count: msgs.length, source,
++            nextBeforeTime: msgs.length ? msgs[0].timeMs - 1 : null,
++            messages: msgs,
++          });
+           return;
+         }
++
+         if (req.method === 'GET' && url.pathname === '/api/socialV2/recent') {
+           const key = String(url.searchParams.get('key') ?? '').trim();
+           const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+@@ -8848,6 +8934,7 @@
+ 
+   // QQ 发送队列（顺序发送 + 间隔，避免触发频率限制）
+   let sendChain = Promise.resolve();
++  let chatArchiveCache = null; // { file, mtime, rows } 长期聊天归档缓存
+   // 自由戳（poke-anyone）的频率记录
+   let pokeAnyTargetTimes = new Map();
+   let pokeAnyTimes = [];
+--- a/src/mcp-qq.js
++++ b/src/mcp-qq.js
+@@ -713,18 +713,22 @@
+ 
+ server.tool(
+   'qq_history',
+-  '翻更早的聊天记录（本地只保留最近约 100 条，这里从 QQ 服务器拉历史）。' +
+-    '返回每条：时间、发言人、内容。**翻页**：把返回里最早那条的 messageId 传回来（messageId 参数）继续往更早翻。' +
++  '翻更早的聊天记录（归档：可翻到 11 月以前的全部私聊）。' +
++    '返回每条：时间、发言人、内容，以及 nextBeforeTime。' +
++    '**翻页**：把返回的 nextBeforeTime 原样传回 beforeTime 参数，继续往更早翻（参数名就叫 beforeTime）。' +
++    'messageId 是旧参数、也还能用（按那条的时间往前翻）。' +
+     '想找「上次聊到哪」「之前说过什么」时用。',
+   {
+     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
+     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
+-    count: z.number().int().min(1).max(100).optional().describe('取多少条，默认 30，最大 100'),
+-    messageId: z.union([z.number(), z.string()]).optional().describe('翻页锚点：上一页最早那条的 messageId'),
++    count: z.number().int().min(1).max(200).optional().describe('取多少条，默认 30，最大 200'),
++    beforeTime: z.number().optional().describe('翻页游标：用上一页返回的 nextBeforeTime（毫秒时间戳）'),
++    messageId: z.union([z.number(), z.string()]).optional().describe('旧参数：以前一页最早那条的 messageId 为锚点'),
+   },
+-  async ({ key, token, count, messageId }) => {
++  async ({ key, token, count, beforeTime, messageId }) => {
+     try {
+       const q = new URLSearchParams({ key, count: String(count ?? 30) });
++      if (beforeTime !== undefined && beforeTime !== null && Number.isFinite(Number(beforeTime))) q.set('beforeTime', String(Math.trunc(Number(beforeTime))));
+       if (messageId !== undefined && messageId !== null && String(messageId).trim() !== '') q.set('messageId', String(messageId).trim());
+       const data = await agentApi(`/api/socialV2/history?${q.toString()}`, {
+         headers: { 'x-agent-token': token },
+--- a/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
++++ b/dsh/agent-presets/qq-chat-v2/agent.cordis.yml
+@@ -42,7 +42,7 @@
+       【翻聊天记录】（2026-12-18 新增）
+       · qq_history(key, token, count?, messageId?) —— 本地只留最近约 100 条；
+         想翻更早的（"上次聊到哪""我们以前说过啥"）就用它，从 QQ 服务器拉历史。
+-      · 翻页：把返回里**最早那条的 messageId** 作为 messageId 传回去，继续往更早翻。
++      · 翻页：把返回的 **nextBeforeTime** 原样传回 `beforeTime` 参数，继续往更早翻（归档，可翻到 11 月以前）。
+       · 看完觉得值得记的，可以 qq_note_append 写一句，下次就不用再翻。
+ 
+       【戳一戳 / 拍一拍】（2026-12-12 新增）

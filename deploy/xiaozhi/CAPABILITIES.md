@@ -41,7 +41,7 @@ QQ App ── QQ协议 ──> SnowLuma（网关，OneBot :3001/:3000）
 |---|---|
 | 收发消息 | `qq_send_message` `qq_send_private_message` `qq_send_group_message` `qq_reply` `qq_send_burst` `qq_send_poke` |
 | 读消息 | `qq_get_unread_messages` `qq_get_recent_messages` `qq_wait_for_messages` `qq_get_message_detail` `qq_get_message_images` `qq_get_forward_msg` `qq_get_my_recent_messages` |
-| 翻更早的历史 | `qq_history`（从 QQ 服务器拉历史，支持 messageId 翻页） |
+| 翻更早的历史 | `qq_history`（读长期归档，**可翻到 11/1**；用返回的 `nextBeforeTime` 作 `beforeTime` 翻页） |
 | 会话管理 | `qq_get_prompt` `qq_social_state` `qq_mark_read` `qq_close_conversation` `qq_set_wake_config` |
 | 群 | `qq_list_groups` `qq_get_group_members` `qq_get_active_members` `qq_get_group_history` |
 | 语音 | `qq_send_voice` `qq_list_voices` |

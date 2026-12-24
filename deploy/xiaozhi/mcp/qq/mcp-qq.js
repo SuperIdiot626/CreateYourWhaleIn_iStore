@@ -713,18 +713,22 @@ server.tool(
 
 server.tool(
   'qq_history',
-  '翻更早的聊天记录（本地只保留最近约 100 条，这里从 QQ 服务器拉历史）。' +
-    '返回每条：时间、发言人、内容。**翻页**：把返回里最早那条的 messageId 传回来（messageId 参数）继续往更早翻。' +
+  '翻更早的聊天记录（归档：可翻到 11 月以前的全部私聊）。' +
+    '返回每条：时间、发言人、内容，以及 nextBeforeTime。' +
+    '**翻页**：把返回的 nextBeforeTime 原样传回 beforeTime 参数，继续往更早翻（参数名就叫 beforeTime）。' +
+    'messageId 是旧参数、也还能用（按那条的时间往前翻）。' +
     '想找「上次聊到哪」「之前说过什么」时用。',
   {
     key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
     token: z.string().describe('会话令牌（见唤醒提示中的【会话令牌】）'),
-    count: z.number().int().min(1).max(100).optional().describe('取多少条，默认 30，最大 100'),
-    messageId: z.union([z.number(), z.string()]).optional().describe('翻页锚点：上一页最早那条的 messageId'),
+    count: z.number().int().min(1).max(200).optional().describe('取多少条，默认 30，最大 200'),
+    beforeTime: z.number().optional().describe('翻页游标：用上一页返回的 nextBeforeTime（毫秒时间戳）'),
+    messageId: z.union([z.number(), z.string()]).optional().describe('旧参数：以前一页最早那条的 messageId 为锚点'),
   },
-  async ({ key, token, count, messageId }) => {
+  async ({ key, token, count, beforeTime, messageId }) => {
     try {
       const q = new URLSearchParams({ key, count: String(count ?? 30) });
+      if (beforeTime !== undefined && beforeTime !== null && Number.isFinite(Number(beforeTime))) q.set('beforeTime', String(Math.trunc(Number(beforeTime))));
       if (messageId !== undefined && messageId !== null && String(messageId).trim() !== '') q.set('messageId', String(messageId).trim());
       const data = await agentApi(`/api/socialV2/history?${q.toString()}`, {
         headers: { 'x-agent-token': token },
