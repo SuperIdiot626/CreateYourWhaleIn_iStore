@@ -1,0 +1,119 @@
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -7464,6 +7464,8 @@
+           const image = String(body.image ?? '').trim();
+           const replyToMessageId = body.replyToMessageId;
+           const atUserId = body.atUserId ?? null;
++          // caption：可选的配文，跟图**同一条消息**（一个气泡）发出，2026-12-24。
++          const caption = String(body.caption ?? '').trim();
+           if (!key || !image) { sendJson({ ok: false, error: 'key 和 image 不能为空' }, 400); return; }
+           if (req.headers['x-agent-token'] && !agentTokenOk(key, req.headers['x-agent-token'])) { sendJson({ ok: false, error: 'agent token 无效' }, 403); return; }
+           if (req.headers['x-agent-token'] && !v2SessionAllowed(key)) { sendJson({ ok: false, error: '目标不在当前模式允许范围内' }, 403); return; }
+@@ -7525,6 +7527,7 @@
+             }
+             if (atUserId && kind === 'group') segments.push({ type: 'at', data: { qq: String(atUserId) } });
+             segments.push({ type: 'image', data: { file: 'base64://' + imgBuf.toString('base64') } });
++            if (caption) segments.push({ type: 'text', data: { text: caption.slice(0, 500) } });
+             const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
+             const params = kind === 'private' ? { user_id: id, message: segments } : { group_id: id, message: segments };
+             const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
+@@ -7555,7 +7558,7 @@
+ 
+             stI.recentMessages.push({
+               messageId: messageId ? String(messageId) : null,
+-              sender: '我', text: '[图片]', plain: '[图片]',
++              sender: '我', text: caption || '[图片]', plain: caption || '[图片]',
+               quoteTargetIsSelf: false, isOwner: true, ownerLabel: '我', isSelf: true,
+               media: [], hasMedia: true, forwardIds: [], hasForward: false, time: Date.now(),
+             });
+--- a/src/mcp-qq.js
++++ b/src/mcp-qq.js
+@@ -1982,29 +1982,30 @@
+       const d = j.data;
+       const minutes = Math.floor((Number(d.duration) || 0) / 60);
+       const videoUrl = `https://www.bilibili.com/video/${bvid}`;
+-      // ① 先发封面图（失败不阻断：至少还有文字链接）
+-      let coverOk = false;
+-      try {
+-        const cover = normalizeBiliCover(d.pic);
+-        if (cover) {
++      const cover = normalizeBiliCover(d.pic);
++      const line = `【B站】${String(d.title || '').trim()}\n${videoUrl}`;
++      // 一条消息：封面图 + 配文（一个气泡，不是两条）。配文太长或图片失败时退回纯文字。
++      let sentWithCover = false;
++      if (cover) {
++        try {
+           await agentApi('/api/socialV2/send-image', {
+             method: 'POST',
+-            body: JSON.stringify({ key, image: cover }),
++            body: JSON.stringify({ key, image: cover, caption: line }),
+             headers: { 'x-agent-token': token },
+             timeoutMs: 60000,
+           });
+-          coverOk = true;
+-        }
+-      } catch {}
+-      // ② 再发文字：标题 + 链接（QQ 能点开）
+-      const line = `【B站】${String(d.title || '').trim()}\n${videoUrl}`;
+-      await agentApi('/api/socialV2/send-message', {
+-        method: 'POST',
+-        body: JSON.stringify({ key, messages: [line] }),
+-        headers: { 'x-agent-token': token },
+-        timeoutMs: 60000,
+-      });
+-      return { content: [{ type: 'text', text: `B站视频已分享（${coverOk ? '封面图 + ' : ''}文字：${String(d.title || '').slice(0, 40)}，${minutes} 分钟，${bvid}）。注：QQ 普通号发不了真卡片，这是最稳的形式。` }] };
++          sentWithCover = true;
++        } catch {}
++      }
++      if (!sentWithCover) {
++        await agentApi('/api/socialV2/send-message', {
++          method: 'POST',
++          body: JSON.stringify({ key, messages: [line] }),
++          headers: { 'x-agent-token': token },
++          timeoutMs: 60000,
++        });
++      }
++      return { content: [{ type: 'text', text: `B站视频已分享（${sentWithCover ? '封面图 + 文字同一条消息' : '文字'}：${String(d.title || '').slice(0, 40)}，${minutes} 分钟，${bvid}）。注：QQ 普通号发不了真卡片，这是最接近卡片的形式。` }] };
+     } catch (error) {
+       return { content: [{ type: 'text', text: `发 B站卡片失败：${error?.message ?? error}` }], isError: true };
+     }
+@@ -2027,26 +2028,28 @@
+   },
+   async ({ key, token, title, url, desc, preview, tag }) => {
+     try {
+-      let coverOk = false;
++      const line = `【${String(tag || '分享')}】${String(title || '').trim()}\n${String(url || '').trim()}`;
++      let sentWithCover = false;
+       if (preview) {
+         try {
+           await agentApi('/api/socialV2/send-image', {
+             method: 'POST',
+-            body: JSON.stringify({ key, image: String(preview) }),
++            body: JSON.stringify({ key, image: String(preview), caption: line }),
+             headers: { 'x-agent-token': token },
+             timeoutMs: 60000,
+           });
+-          coverOk = true;
++          sentWithCover = true;
+         } catch {}
+       }
+-      const line = `【${String(tag || '分享')}】${String(title || '').trim()}\n${String(url || '').trim()}`;
+-      await agentApi('/api/socialV2/send-message', {
+-        method: 'POST',
+-        body: JSON.stringify({ key, messages: [line] }),
+-        headers: { 'x-agent-token': token },
+-        timeoutMs: 60000,
+-      });
+-      return { content: [{ type: 'text', text: `已分享${coverOk ? '（封面图 + 标题链接）' : '（标题链接）'}。注：QQ 普通号发不了真卡片。` }] };
++      if (!sentWithCover) {
++        await agentApi('/api/socialV2/send-message', {
++          method: 'POST',
++          body: JSON.stringify({ key, messages: [line] }),
++          headers: { 'x-agent-token': token },
++          timeoutMs: 60000,
++        });
++      }
++      return { content: [{ type: 'text', text: `已分享${sentWithCover ? '（封面图 + 标题链接同一条消息）' : '（标题链接）'}。注：QQ 普通号发不了真卡片。` }] };
+     } catch (error) {
+       return { content: [{ type: 'text', text: `发卡片失败：${error?.message ?? error}` }], isError: true };
+     }
