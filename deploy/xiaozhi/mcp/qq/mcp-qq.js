@@ -7,6 +7,7 @@
 //   allow.groups / allow.private，否则拒绝 —— agent 只能往被允许的地方发消息。
 // - 所有调用走 OneBot HTTP API（httpUrl + accessToken）。
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1893,6 +1894,45 @@ function extractBvid(text) {
   const m = /(BV[0-9A-Za-z]{10})/.exec(String(text || ''));
   return m ? m[1] : '';
 }
+// 官方 B站卡片模板（com.tencent.miniapp_01，2026-12-24 从她收到的真实卡片抄的）。
+// 之前用 structmsg/news 模板，QQ 回「发送者版本过低，无法展示内容」—— 那个模板已不被接受。
+function buildBiliMiniAppCard({ title, desc, preview, url, uin, nick }) {
+  const t = String(title || '').slice(0, 80);
+  const u = String(url || '');
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    ver: '1.0.0.19',
+    prompt: `[QQ小程序]${t}`,
+    config: {
+      type: 'normal', width: 0, height: 0, forward: 1, autoSize: 0,
+      ctime: now, token: crypto.randomBytes(16).toString('hex'),
+    },
+    needShareCallBack: false,
+    app: 'com.tencent.miniapp_01',
+    view: 'view_8C8E89B49BE609866298ADDFF2DBABA4',
+    meta: {
+      detail_1: {
+        appid: '1109937557',
+        appType: 0,
+        title: '哔哩哔哩',
+        desc: String(desc || t).slice(0, 80),
+        icon: 'http://miniapp.gtimg.cn/public/appicon/432b76be3a548fc128acaa6c1ec90131_200.jpg',
+        preview: String(preview || ''),
+        url: u,
+        scene: 1036,
+        host: { uin: Number(uin) || 0, nick: String(nick || '') },
+        shareTemplateId: '8C8E89B49BE609866298ADDFF2DBABA4',
+        shareTemplateData: {},
+        qqdocurl: u,
+        showLittleTail: '',
+        gamePoints: '',
+        gamePointsUrl: '',
+        shareOrigin: 0,
+      },
+    },
+  };
+}
+
 function buildNewsCard({ title, desc, url, preview, tag = '哔哩哔哩', uin = 0, ctime = 0 }) {
   const t = String(title || '').slice(0, 80);
   return {
@@ -1939,18 +1979,16 @@ server.tool(
       if (j.code !== 0 || !j.data) throw new Error(j.message || 'B站接口没有返回数据');
       const d = j.data;
       let uin = 0;
-      try { const info = await onebot('get_login_info'); uin = Number(info?.user_id) || 0; } catch {}
+      let nick = '';
+      try { const info = await onebot('get_login_info'); uin = Number(info?.user_id) || 0; nick = String(info?.nickname || ''); } catch {}
       const minutes = Math.floor((Number(d.duration) || 0) / 60);
-      const desc = (d.desc && String(d.desc).trim()) ? String(d.desc).replace(/\s+/g, ' ').slice(0, 80)
-        : `${d.owner?.name || '哔哩哔哩'} · ${Number(d.stat?.view) || 0} 播放`;
-      const card = buildNewsCard({
+      const card = buildBiliMiniAppCard({
         title: d.title,
-        desc,
-        url: `https://www.bilibili.com/video/${bvid}`,
+        desc: d.title,
         preview: normalizeBiliCover(d.pic),
-        tag: '哔哩哔哩',
+        url: `https://www.bilibili.com/video/${bvid}`,
         uin,
-        ctime: d.pubdate,
+        nick,
       });
       const data = await agentApi('/api/socialV2/send-card', {
         method: 'POST',
@@ -1968,7 +2006,8 @@ server.tool(
 server.tool(
   'qq_send_card',
   '发一张带封面图/标题/简介的**链接分享卡片**（QQ 的 news 卡片）。' +
-    '用于 B站以外的链接、或者想自定义卡片内容时；B站视频优先用 qq_send_bili_card 自动抓信息。',
+    '用于 B站以外的链接、或者想自定义卡片内容时；B站视频优先用 qq_send_bili_card 自动抓信息。' +
+    '如果 QQ 显示「发送者版本过低」，说明 news 模板这种普通号发不出去 —— 这种情况改用 qq_send_message 发链接，或 B站用 qq_send_bili_card（官方小程序模板）。',
   {
     key: z.string().describe('会话 key，格式 private:QQ号 或 group:群号'),
     token: z.string().describe('会话令牌'),
