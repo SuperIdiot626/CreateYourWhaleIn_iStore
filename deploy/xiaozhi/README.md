@@ -1022,3 +1022,21 @@ App 端请求签名依赖第三方服务 `hkey.qcciii.com`，该域名已 NXDOMA
 - 整体替换 `/mnt/sata1-4/Scripts/heybox`（旧版备份 `heybox.bak-20261226-*`），`account.env` 与 `node_modules` 保留
 - 实测 2026-12-26 18:41：签到 ✅ + 3 个分享任务 ✅（H币 11687）
 - 仍失败项：`发布一篇《…》相关的内容` —— 小黑盒提示「你的账号无法使用该功能」，是账号权限问题，不是签名问题
+
+## 2026-12-26 小黑盒自动化全部关闭（风控，等换号）
+
+因账号被风控（发帖功能受限），按要求把小黑盒相关**自动化**全部关掉：
+
+| 项 | 处理 |
+|---|---|
+| 每日签到 cron（`/etc/crontabs/root` 的 `15 0` / `15 8` 两行 `heybox-sign.sh`） | 注释掉（标记 `# [2026-12-26 风控暂停]`）；crontab 备份 `root.bak-heybox-*` |
+| 插件「随机醒 / 自动逛小黑盒」（dsh-heybox 生物钟） | 写 `~/.dsh/heybox.config.json`：`{"night":{"enabled":false}}`（插件每 tick 读取，无需改代码） |
+| 自主时间任务池里的「逛小黑盒」 | 从 `bridge.js` autonomyPrompt 的 tasks 移除（bridge 已重启生效） |
+
+保留：手动的小黑盒工具（`heybox_*`，聊天时问她还能看）、旧账号凭证（`~/.heybox-ai/credentials.json`）；
+换号后重新扫码即可。
+
+恢复方法：
+- 签到：取消 cron 两行注释（并视情况把 `account.env` 的 `heybox_skip_publish` 改 0）
+- 夜间逛：`heybox.config.json` 里 `night.enabled` 改 true（或删掉该文件回到默认）
+- 自主任务：把 `{ name: '逛小黑盒', steps: ... }` 加回 bridge.js 的 tasks 数组
