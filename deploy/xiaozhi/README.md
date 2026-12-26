@@ -1008,3 +1008,17 @@ qzone_like / qzone_unlike(tid)   → 同理
 
 **最终做法**：`qq_send_bili_card` = **一条消息：封面图 + 「【B站】标题 + 链接」**（图片+文字同气泡，
 链接可点）。`qq_send_card` 同理。不要再尝试拼 json 卡片。
+
+## 2026-12-26 小黑盒签到失效修复
+
+**现象**：小黑盒每日任务从 12/22 起全部失败：
+`账号[1][16150383]任务执行失败: getaddrinfo ENOTFOUND hkey.qcciii.com`
+
+**原因**：`/mnt/sata1-4/Scripts/heybox` 是第三方签到脚本（eiconnor/heybox 家族），
+App 端请求签名依赖第三方服务 `hkey.qcciii.com`，该域名已 NXDOMAIN（服务下线）。
+
+**修法**：换成自带本地签名的分支（renaxm/heybox-sign-local）：
+- 新增 `src/heybox/native-signature.js`（本地计算 App hkey / _rnd），`constants.js` 里 HKEY_API 默认空 = 走本地
+- 整体替换 `/mnt/sata1-4/Scripts/heybox`（旧版备份 `heybox.bak-20261226-*`），`account.env` 与 `node_modules` 保留
+- 实测 2026-12-26 18:41：签到 ✅ + 3 个分享任务 ✅（H币 11687）
+- 仍失败项：`发布一篇《…》相关的内容` —— 小黑盒提示「你的账号无法使用该功能」，是账号权限问题，不是签名问题
